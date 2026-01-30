@@ -1,7 +1,6 @@
 import os
 import uuid
 import json
-import hashlib
 import time
 import requests
 import jwt
@@ -10,10 +9,9 @@ from urllib.parse import quote
 from cryptography.hazmat.primitives import serialization
 from jwt.algorithms import RSAAlgorithm
 from fastapi import APIRouter, Request, HTTPException, Form
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 import pathlib
-import firebase_admin.auth
 from database.redis_db import set_auth_session, get_auth_session, set_auth_code, get_auth_code, delete_auth_code
 
 router = APIRouter(
@@ -147,7 +145,7 @@ async def auth_token(
     Used for both initial sign-in and account linking flows
 
     Args:
-        use_custom_token: If True, also generate Firebase custom token (default: True)
+        use_custom_token: If True, also return Cognito ID token under custom_token for compatibility.
     """
     if grant_type != 'authorization_code':
         raise HTTPException(status_code=400, detail="Unsupported grant type")
@@ -193,238 +191,100 @@ async def auth_token(
 
 async def _google_auth_redirect(session_id: str):
     """
-    Redirect to Google OAuth for authentication
+    Redirect to Cognito Hosted UI for Google authentication
     """
-    client_id = os.getenv('GOOGLE_CLIENT_ID')
-    api_base_url = os.getenv('BASE_API_URL')
-
-    if not client_id:
-        raise HTTPException(status_code=500, detail="Google client ID not configured")
-    if not api_base_url:
-        raise HTTPException(status_code=500, detail="BASE_API_URL not configured")
-
-    callback_url = f"{api_base_url}/v1/auth/callback/google"
-
-    google_auth_url = (
-        f"https://accounts.google.com/o/oauth2/v2/auth?"
-        f"client_id={quote(client_id)}&"
-        f"redirect_uri={quote(callback_url)}&"
-        f"response_type=code&"
-        f"scope={quote('openid email profile')}&"
-        f"state={quote(session_id)}"
-    )
-
-    return RedirectResponse(url=google_auth_url)
+    return _cognito_auth_redirect(session_id, identity_provider="Google", callback_path="google")
 
 
 async def _apple_auth_redirect(session_id: str):
     """
-    Redirect to Apple OAuth for authentication
+    Redirect to Cognito Hosted UI for Apple authentication
     """
-    client_id = os.getenv('APPLE_CLIENT_ID')
+    return _cognito_auth_redirect(session_id, identity_provider="SignInWithApple", callback_path="apple")
+
+
+def _cognito_auth_redirect(session_id: str, identity_provider: str, callback_path: str):
+    cognito_domain = os.getenv('COGNITO_DOMAIN')
+    client_id = os.getenv('COGNITO_APP_CLIENT_ID')
     api_base_url = os.getenv('BASE_API_URL')
 
+    if not cognito_domain:
+        raise HTTPException(status_code=500, detail="COGNITO_DOMAIN not configured")
     if not client_id:
-        raise HTTPException(status_code=500, detail="Apple client ID not configured")
+        raise HTTPException(status_code=500, detail="COGNITO_APP_CLIENT_ID not configured")
     if not api_base_url:
         raise HTTPException(status_code=500, detail="BASE_API_URL not configured")
 
-    callback_url = f"{api_base_url}/v1/auth/callback/apple"
-
-    apple_auth_url = (
-        f"https://appleid.apple.com/auth/authorize?"
-        f"client_id={client_id}&"
-        f"redirect_uri={callback_url}&"
+    callback_url = f"{api_base_url}/v1/auth/callback/{callback_path}"
+    cognito_auth_url = (
+        f"https://{cognito_domain}/oauth2/authorize?"
+        f"client_id={quote(client_id)}&"
+        f"redirect_uri={quote(callback_url)}&"
         f"response_type=code&"
-        f"scope=name email&"
-        f"response_mode=form_post&"
-        f"state={session_id}"
+        f"scope={quote('openid email profile')}&"
+        f"state={quote(session_id)}&"
+        f"identity_provider={quote(identity_provider)}"
     )
 
-    return RedirectResponse(url=apple_auth_url)
+    return RedirectResponse(url=cognito_auth_url)
 
 
 async def _exchange_provider_code_for_oauth_credentials(provider: str, code: str, session_data: dict) -> str:
     """
-    Exchange provider-specific code for OAuth credentials
+    Exchange Cognito authorization code for OAuth credentials
     """
-    if provider == 'google':
-        return await _exchange_google_code_for_oauth_credentials(code, session_data)
-    elif provider == 'apple':
-        return await _exchange_apple_code_for_oauth_credentials(code, session_data)
-    else:
-        raise HTTPException(status_code=400, detail="Unsupported provider")
+    return await _exchange_cognito_code_for_oauth_credentials(provider, code)
 
 
-async def _exchange_google_code_for_oauth_credentials(code: str, session_data: dict) -> str:
+async def _exchange_cognito_code_for_oauth_credentials(provider: str, code: str) -> str:
     """
-    Exchange Google authorization code for Google OAuth tokens
+    Exchange Cognito authorization code for tokens from Hosted UI.
     """
-    client_id = os.getenv('GOOGLE_CLIENT_ID')
-    client_secret = os.getenv('GOOGLE_CLIENT_SECRET')
+    cognito_domain = os.getenv('COGNITO_DOMAIN')
+    client_id = os.getenv('COGNITO_APP_CLIENT_ID')
     api_base_url = os.getenv('BASE_API_URL')
 
-    if not all([client_id, client_secret, api_base_url]):
-        raise HTTPException(status_code=500, detail="Google OAuth not properly configured")
+    if not all([cognito_domain, client_id, api_base_url]):
+        raise HTTPException(status_code=500, detail="Cognito OAuth not properly configured")
 
-    callback_url = f"{api_base_url}/v1/auth/callback/google"
-
-    # Exchange code for Google tokens
-    token_url = "https://oauth2.googleapis.com/token"
+    callback_url = f"{api_base_url}/v1/auth/callback/{provider}"
+    token_url = f"https://{cognito_domain}/oauth2/token"
     token_data = {
-        'code': code,
-        'client_id': client_id,
-        'client_secret': client_secret,
-        'redirect_uri': callback_url,
         'grant_type': 'authorization_code',
+        'client_id': client_id,
+        'code': code,
+        'redirect_uri': callback_url,
     }
 
-    token_response = requests.post(token_url, data=token_data)
+    token_response = requests.post(
+        token_url, data=token_data, headers={'Content-Type': 'application/x-www-form-urlencoded'}
+    )
     if token_response.status_code != 200:
-        raise HTTPException(status_code=400, detail="Failed to exchange Google code")
+        print(f"Cognito token exchange failed: {token_response.text}")
+        raise HTTPException(status_code=400, detail="Failed to exchange Cognito code")
 
     token_json = token_response.json()
     id_token = token_json.get('id_token')
     access_token = token_json.get('access_token')
 
     if not id_token or not access_token:
-        raise HTTPException(status_code=400, detail="Invalid Google token response")
+        raise HTTPException(status_code=400, detail="Invalid Cognito token response")
 
-    # Return OAuth credentials for client-side Firebase authentication
     oauth_credentials = {
-        'provider': 'google',
+        'provider': provider,
         'id_token': id_token,
         'access_token': access_token,
-        'provider_id': 'google.com',
+        'provider_id': provider,
     }
 
     return json.dumps(oauth_credentials)
 
 
-async def _exchange_apple_code_for_oauth_credentials(code: str, session_data: dict) -> str:
-    """
-    Exchange Apple authorization code for Apple OAuth tokens
-    """
-    try:
-        # Get Apple configuration
-        client_id = os.getenv('APPLE_CLIENT_ID')
-        team_id = os.getenv('APPLE_TEAM_ID')
-        key_id = os.getenv('APPLE_KEY_ID')
-        private_key_content = os.getenv('APPLE_PRIVATE_KEY')
-
-        if not all([client_id, team_id, key_id, private_key_content]):
-            raise HTTPException(
-                status_code=500, detail="Apple authentication not properly configured. Missing environment variables."
-            )
-
-        # Generate client secret JWT
-        client_secret = _generate_apple_client_secret(client_id, team_id, key_id, private_key_content)
-
-        # Exchange authorization code for Apple tokens
-        api_base_url = os.getenv('BASE_API_URL')
-        if not api_base_url:
-            raise HTTPException(status_code=500, detail="BASE_API_URL not configured")
-
-        callback_url = f"{api_base_url}/v1/auth/callback/apple"
-
-        token_url = "https://appleid.apple.com/auth/token"
-        token_data = {
-            'client_id': client_id,
-            'client_secret': client_secret,
-            'code': code,
-            'grant_type': 'authorization_code',
-            'redirect_uri': callback_url,
-        }
-
-        token_response = requests.post(
-            token_url, data=token_data, headers={'Content-Type': 'application/x-www-form-urlencoded'}
-        )
-
-        if token_response.status_code != 200:
-            print(f"Apple token exchange failed: {token_response.text}")
-            raise HTTPException(status_code=400, detail="Failed to exchange Apple authorization code")
-
-        token_json = token_response.json()
-        id_token = token_json.get('id_token')
-        access_token = token_json.get('access_token')  # Apple typically returns access_token
-
-        if not id_token:
-            raise HTTPException(status_code=400, detail="No ID token received from Apple")
-
-        # Return OAuth credentials for client-side Firebase authentication
-        oauth_credentials = {
-            'provider': 'apple',
-            'id_token': id_token,
-            'access_token': access_token,
-            'provider_id': 'apple.com',
-        }
-
-        return json.dumps(oauth_credentials)
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"Error exchanging Apple code for tokens: {e}")
-        raise HTTPException(status_code=500, detail="Failed to exchange Apple code for tokens")
-
-
 async def _generate_custom_token(provider: str, id_token: str, access_token: str = None) -> str:
     """
-    Generate Firebase custom token by signing in with OAuth credentials
-    This ensures we get the same Firebase UID that client-side auth would create
-    Works with any bundle ID - perfect for multiple developers
+    For Cognito flows, return the ID token for compatibility with callers expecting a custom token.
     """
-    try:
-        # Get Firebase API Key from environment
-        firebase_api_key = os.getenv('FIREBASE_API_KEY')
-        if not firebase_api_key:
-            raise Exception("FIREBASE_API_KEY not configured")
-
-        # Sign in with OAuth credential using Firebase Auth REST API
-        sign_in_url = f"https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key={firebase_api_key}"
-
-        # Prepare the postBody based on provider
-        if provider == 'google':
-            post_body = f'id_token={id_token}&providerId=google.com'
-            if access_token:
-                post_body += f'&access_token={access_token}'
-        elif provider == 'apple':
-            post_body = f'id_token={id_token}&providerId=apple.com'
-            if access_token:
-                post_body += f'&access_token={access_token}'
-        else:
-            raise Exception(f"Unsupported provider: {provider}")
-
-        payload = {
-            'postBody': post_body,
-            'requestUri': 'http://localhost',
-            'returnIdpCredential': True,
-            'returnSecureToken': True,
-        }
-
-        # Call Firebase Auth REST API to sign in
-        response = requests.post(sign_in_url, json=payload)
-
-        if response.status_code != 200:
-            print(f"Firebase sign-in failed: {response.text}")
-            raise Exception(f"Firebase sign-in failed: {response.text}")
-
-        result = response.json()
-        firebase_uid = result.get('localId')
-
-        if not firebase_uid:
-            raise Exception("No Firebase UID returned from sign-in")
-
-        print(f"Firebase sign-in successful for {provider}, UID: {firebase_uid}")
-
-        # Create custom token for this UID
-        custom_token = firebase_admin.auth.create_custom_token(firebase_uid)
-
-        return custom_token.decode('utf-8') if isinstance(custom_token, bytes) else custom_token
-
-    except Exception as e:
-        print(f"Error in _generate_custom_token: {e}")
-        raise
+    return id_token
 
 
 def _generate_apple_client_secret(client_id: str, team_id: str, key_id: str, private_key_content: str) -> str:

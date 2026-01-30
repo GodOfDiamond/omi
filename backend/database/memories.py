@@ -2,16 +2,45 @@ import copy
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 
-from google.cloud import firestore
-from google.cloud.firestore_v1 import FieldFilter
+from boto3.dynamodb.conditions import Key
 
-from ._client import db
-from database import users as users_db
+from database.dynamodb_client import (
+    build_memory_sk,
+    build_user_pk,
+    build_update_expression,
+    coerce_datetime_fields,
+    convert_decimals,
+    get_table,
+    query_by_prefix,
+    query_gsi_custom,
+    to_epoch_seconds,
+    to_iso_datetime,
+)
 from utils import encryption
 from .helpers import set_data_protection_level, prepare_for_write, prepare_for_read
 
 memories_collection = 'memories'
 users_collection = 'users'
+memory_date_fields = ['created_at', 'updated_at']
+table = get_table()
+
+
+def _normalize_memory_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    normalized = convert_decimals(item)
+    for field in [
+        'pk',
+        'sk',
+        'gsi_pk',
+        'gsi_sk',
+        'gsi_category_pk',
+        'gsi_category_sk',
+        'gsi_memory_pk',
+        'gsi_memory_sk',
+        'entity_type',
+        'created_at_ts',
+    ]:
+        normalized.pop(field, None)
+    return coerce_datetime_fields(normalized, memory_date_fields)
 
 
 # *********************************
@@ -55,6 +84,53 @@ def _prepare_memory_for_read(memory_data: Optional[Dict[str, Any]], uid: str) ->
     return memory_data
 
 
+def _query_memories(
+    uid: str,
+    limit: int,
+    offset: int,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    filter_expression=None,
+):
+    pk = build_user_pk(uid)
+    start_ts = to_epoch_seconds(start_date) if start_date else None
+    end_ts = to_epoch_seconds(end_date) if end_date else None
+
+    if start_ts is not None or end_ts is not None:
+        if start_ts is None:
+            start_ts = 0
+        if end_ts is None:
+            end_ts = int(datetime.now(timezone.utc).timestamp())
+        start_key = build_memory_sk(start_ts, "")
+        end_key = build_memory_sk(end_ts, "zzz")
+        key_expression = Key("pk").eq(pk) & Key("sk").between(start_key, end_key)
+        query_kwargs = {"KeyConditionExpression": key_expression, "ScanIndexForward": False}
+    else:
+        query_kwargs = {
+            "KeyConditionExpression": Key("pk").eq(pk) & Key("sk").begins_with("MEM#"),
+            "ScanIndexForward": False,
+        }
+
+    if filter_expression is not None:
+        query_kwargs["FilterExpression"] = filter_expression
+
+    items: List[Dict[str, Any]] = []
+    last_key = None
+    target_count = limit + offset
+
+    while True:
+        if last_key:
+            query_kwargs["ExclusiveStartKey"] = last_key
+        response = table.query(**query_kwargs)
+        items.extend(response.get("Items", []))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key or len(items) >= target_count:
+            break
+
+    sliced = items[offset : offset + limit]
+    return [_normalize_memory_item(item) for item in sliced]
+
+
 # *****************************
 # ********** CRUD *************
 # *****************************
@@ -70,67 +146,82 @@ def get_memories(
     end_date: Optional[datetime] = None,
 ):
     print('get_memories db', uid, limit, offset, categories, start_date, end_date)
-    memories_ref = db.collection(users_collection).document(uid).collection(memories_collection)
+    memories = []
 
     if categories:
-        memories_ref = memories_ref.where(filter=FieldFilter('category', 'in', categories))
+        for category in categories:
+            response = query_gsi_custom(
+                table,
+                index_name="gsi_memory_category",
+                pk_attr="gsi_category_pk",
+                pk_value=f"USER#{uid}#CAT#{category}",
+                scan_forward=False,
+            )
+            memories.extend(response.get("Items", []))
+        memories = [item for item in memories if item.get("entity_type") == "memory"]
+        memories = [_normalize_memory_item(item) for item in memories]
+        if start_date or end_date:
+            start_ts = to_epoch_seconds(start_date) if start_date else 0
+            end_ts = to_epoch_seconds(end_date) if end_date else int(datetime.now(timezone.utc).timestamp())
+            memories = [
+                memory for memory in memories if start_ts <= to_epoch_seconds(memory.get("created_at")) <= end_ts
+            ]
+    else:
+        memories = _query_memories(uid, limit, offset, start_date, end_date)
 
-    if start_date:
-        memories_ref = memories_ref.where(filter=FieldFilter('created_at', '>=', start_date))
-
-    if end_date:
-        memories_ref = memories_ref.where(filter=FieldFilter('created_at', '<=', end_date))
-
-    memories_ref = (
-        memories_ref.order_by('scoring', direction=firestore.Query.DESCENDING)
-        .order_by('created_at', direction=firestore.Query.DESCENDING)
-        .limit(limit)
-        .offset(offset)
-    )
-
-    # TODO: put user review to firestore query
-    memories = [doc.to_dict() for doc in memories_ref.stream()]
     print("get_memories", len(memories))
-    result = [memory for memory in memories if memory['user_review'] is not False]
-    return result
+    result = [memory for memory in memories if memory.get('user_review') is not False]
+    result.sort(
+        key=lambda x: (
+            x.get('scoring', 0),
+            to_epoch_seconds(x.get('created_at')) or 0,
+        ),
+        reverse=True,
+    )
+    return result[offset : offset + limit]
 
 
 @prepare_for_read(decrypt_func=_prepare_memory_for_read)
 def get_user_public_memories(uid: str, limit: int = 100, offset: int = 0):
     print('get_public_memories', limit, offset)
-
-    memories_ref = db.collection(users_collection).document(uid).collection(memories_collection)
-    memories_ref = memories_ref.order_by('scoring', direction=firestore.Query.DESCENDING).order_by(
-        'created_at', direction=firestore.Query.DESCENDING
-    )
-
-    memories_ref = memories_ref.limit(limit).offset(offset)
-
-    memories = [doc.to_dict() for doc in memories_ref.stream()]
-
-    # Consider visibility as 'public' if it's missing
+    memories = _query_memories(uid, limit, offset)
     public_memories = [memory for memory in memories if memory.get('visibility', 'public') == 'public']
-
-    return public_memories
+    public_memories.sort(
+        key=lambda x: (
+            x.get('scoring', 0),
+            to_epoch_seconds(x.get('created_at')) or 0,
+        ),
+        reverse=True,
+    )
+    return public_memories[offset : offset + limit]
 
 
 @prepare_for_read(decrypt_func=_prepare_memory_for_read)
 def get_non_filtered_memories(uid: str, limit: int = 100, offset: int = 0):
     print('get_non_filtered_memories', uid, limit, offset)
-    memories_ref = db.collection(users_collection).document(uid).collection(memories_collection)
-    memories_ref = memories_ref.order_by('created_at', direction=firestore.Query.DESCENDING)
-    memories_ref = memories_ref.limit(limit).offset(offset)
-    memories = [doc.to_dict() for doc in memories_ref.stream()]
-    return memories
+    return _query_memories(uid, limit, offset)
 
 
 @set_data_protection_level(data_arg_name='data')
 @prepare_for_write(data_arg_name='data', prepare_func=_prepare_data_for_write)
 def create_memory(uid: str, data: dict):
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    memory_ref = memories_ref.document(data['id'])
-    memory_ref.set(data)
+    created_at_ts = to_epoch_seconds(data.get('created_at')) or int(datetime.now(timezone.utc).timestamp())
+    item = copy.deepcopy(data)
+    item['pk'] = build_user_pk(uid)
+    item['sk'] = build_memory_sk(created_at_ts, data['id'])
+    item['entity_type'] = 'memory'
+    item['created_at_ts'] = created_at_ts
+    item['created_at'] = to_iso_datetime(data.get('created_at')) or datetime.now(timezone.utc).isoformat()
+    item['gsi_memory_pk'] = f"MEM#{data['id']}"
+    item['gsi_memory_sk'] = build_user_pk(uid)
+    if data.get('conversation_id'):
+        item['gsi_pk'] = f"CONV#{data['conversation_id']}"
+        item['gsi_sk'] = build_memory_sk(created_at_ts, data['id'])
+    if data.get('category'):
+        item['gsi_category_pk'] = f"USER#{uid}#CAT#{data['category']}"
+        item['gsi_category_sk'] = build_memory_sk(created_at_ts, data['id'])
+    table.put_item(Item=item)
+    item.clear()
 
 
 @set_data_protection_level(data_arg_name='data')
@@ -139,268 +230,88 @@ def save_memories(uid: str, data: List[dict]):
     if not data:
         return
 
-    batch = db.batch()
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    for memory in data:
-        memory_ref = memories_ref.document(memory['id'])
-        batch.set(memory_ref, memory)
-    batch.commit()
+    with table.batch_writer() as batch:
+        for memory in data:
+            created_at_ts = to_epoch_seconds(memory.get('created_at')) or int(datetime.now(timezone.utc).timestamp())
+            item = copy.deepcopy(memory)
+            item['pk'] = build_user_pk(uid)
+            item['sk'] = build_memory_sk(created_at_ts, memory['id'])
+            item['entity_type'] = 'memory'
+            item['created_at_ts'] = created_at_ts
+            item['created_at'] = to_iso_datetime(memory.get('created_at')) or datetime.now(timezone.utc).isoformat()
+            item['gsi_memory_pk'] = f"MEM#{memory['id']}"
+            item['gsi_memory_sk'] = build_user_pk(uid)
+            if memory.get('conversation_id'):
+                item['gsi_pk'] = f"CONV#{memory['conversation_id']}"
+                item['gsi_sk'] = build_memory_sk(created_at_ts, memory['id'])
+            if memory.get('category'):
+                item['gsi_category_pk'] = f"USER#{uid}#CAT#{memory['category']}"
+                item['gsi_category_sk'] = build_memory_sk(created_at_ts, memory['id'])
+            batch.put_item(Item=item)
 
 
 def delete_memories(uid: str):
-    batch = db.batch()
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    for doc in memories_ref.stream():
-        batch.delete(doc.reference)
-    batch.commit()
+    pk = build_user_pk(uid)
+    response = query_by_prefix(table, pk, "MEM#")
+    items = response.get("Items", [])
+    if not items:
+        return
+    with table.batch_writer() as batch:
+        for item in items:
+            batch.delete_item(Key={"pk": item["pk"], "sk": item["sk"]})
 
 
 @prepare_for_read(decrypt_func=_prepare_memory_for_read)
 def get_memory(uid: str, memory_id: str):
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    memory_ref = memories_ref.document(memory_id)
-    memory_data = memory_ref.get().to_dict()
-    return memory_data
+    response = query_gsi_custom(
+        table,
+        index_name="gsi_memory_id",
+        pk_attr="gsi_memory_pk",
+        pk_value=f"MEM#{memory_id}",
+    )
+    items = response.get("Items", [])
+    if not items:
+        return None
+    return _normalize_memory_item(items[0])
 
 
 def get_memories_by_ids(uid: str, memory_ids: List[str]) -> List[dict]:
     """
     Batch fetch multiple memories by their IDs.
-    Uses Firestore's get_all for efficient batch retrieval.
     """
     if not memory_ids:
         return []
 
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-
-    doc_refs = [memories_ref.document(memory_id) for memory_id in memory_ids]
-    docs = db.get_all(doc_refs)
-
     memories = []
-    for doc in docs:
-        if doc.exists:
-            memory_data = doc.to_dict()
-            # Apply decryption if needed
-            memory_data = _prepare_memory_for_read(memory_data, uid)
-            if memory_data:
-                memories.append(memory_data)
+    for memory_id in memory_ids:
+        response = query_gsi_custom(
+            table,
+            index_name="gsi_memory_id",
+            pk_attr="gsi_memory_pk",
+            pk_value=f"MEM#{memory_id}",
+        )
+        items = response.get("Items", [])
+        if not items:
+            continue
+        memory_data = _normalize_memory_item(items[0])
+        memory_data = _prepare_memory_for_read(memory_data, uid)
+        if memory_data:
+            memories.append(memory_data)
 
     return memories
 
 
 def review_memory(uid: str, memory_id: str, value: bool):
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    memory_ref = memories_ref.document(memory_id)
-    memory_ref.update({'reviewed': True, 'user_review': value})
-
-
-def set_memory_kg_extracted(uid: str, memory_id: str):
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    memory_ref = memories_ref.document(memory_id)
-    memory_ref.update({'kg_extracted': True})
-
-
-def change_memory_visibility(uid: str, memory_id: str, value: str):
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    memory_ref = memories_ref.document(memory_id)
-    memory_ref.update({'visibility': value})
-
-
-def update_memory_fields(uid: str, memory_id: str, data: dict):
-    """Updates specified fields for a memory and sets the updated_at timestamp."""
-    if not data:
+    response = query_gsi_custom(
+        table,
+        index_name="gsi_memory_id",
+        pk_attr="gsi_memory_pk",
+        pk_value=f"MEM#{memory_id}",
+    )
+    items = response.get("Items", [])
+    if not items:
         return
-
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    memory_ref = memories_ref.document(memory_id)
-
-    update_payload = data.copy()
-    update_payload['updated_at'] = datetime.now(timezone.utc)
-    memory_ref.update(update_payload)
-
-
-def edit_memory(uid: str, memory_id: str, value: str):
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    memory_ref = memories_ref.document(memory_id)
-
-    doc_snapshot = memory_ref.get()
-    if not doc_snapshot.exists:
-        return
-
-    doc_level = doc_snapshot.to_dict().get('data_protection_level', 'standard')
-    content = value
-    if doc_level == 'enhanced':
-        content = encryption.encrypt(content, uid)
-
-    memory_ref.update({'content': content, 'edited': True, 'updated_at': datetime.now(timezone.utc)})
-
-
-def delete_memory(uid: str, memory_id: str):
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    memory_ref = memories_ref.document(memory_id)
-    memory_ref.delete()
-
-
-def delete_all_memories(uid: str):
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    batch = db.batch()
-    for doc in memories_ref.stream():
-        batch.delete(doc.reference)
-    batch.commit()
-
-
-def get_memory_ids_for_conversation(uid: str, conversation_id: str) -> List[str]:
-    """Get all memory IDs associated with a conversation."""
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    query = memories_ref.where(filter=FieldFilter('memory_id', '==', conversation_id))
-
-    memory_ids = [doc.id for doc in query.stream()]
-    return memory_ids
-
-
-def delete_memories_for_conversation(uid: str, memory_id: str):
-    batch = db.batch()
-    user_ref = db.collection(users_collection).document(uid)
-    memories_ref = user_ref.collection(memories_collection)
-    query = memories_ref.where(filter=FieldFilter('memory_id', '==', memory_id))
-
-    removed_ids = []
-    for doc in query.stream():
-        batch.delete(doc.reference)
-        removed_ids.append(doc.id)
-    batch.commit()
-    print('delete_memories_for_conversation', memory_id, len(removed_ids))
-
-
-def unlock_all_memories(uid: str):
-    """
-    Finds all memories for a user with is_locked: True and updates them to is_locked = False.
-    """
-    memories_ref = db.collection(users_collection).document(uid).collection(memories_collection)
-    locked_memories_query = memories_ref.where(filter=FieldFilter('is_locked', '==', True))
-
-    batch = db.batch()
-    docs = locked_memories_query.stream()
-    count = 0
-    for doc in docs:
-        batch.update(doc.reference, {'is_locked': False})
-        count += 1
-        if count >= 499:  # Firestore batch limit is 500
-            batch.commit()
-            batch = db.batch()
-            count = 0
-    if count > 0:
-        batch.commit()
-    print(f"Unlocked all memories for user {uid}")
-
-
-# **************************************
-# ********* MIGRATION HELPERS **********
-# **************************************
-
-
-def get_memories_to_migrate(uid: str, target_level: str) -> List[dict]:
-    """
-    Finds all memories that are not at the target protection level by fetching all documents
-    and filtering them in memory. This simplifies the code but may be less performant for
-    users with a very large number of documents.
-    """
-    memories_ref = db.collection(users_collection).document(uid).collection(memories_collection)
-    all_memories = memories_ref.select(['data_protection_level']).stream()
-
-    to_migrate = []
-    for doc in all_memories:
-        doc_data = doc.to_dict()
-        current_level = doc_data.get('data_protection_level', 'standard')
-        if target_level != current_level:
-            to_migrate.append({'id': doc.id, 'type': 'memory'})
-
-    return to_migrate
-
-
-def migrate_memories_level_batch(uid: str, memory_ids: List[str], target_level: str):
-    """
-    Migrates a batch of memories to the target protection level.
-    """
-    batch = db.batch()
-    memories_ref = db.collection(users_collection).document(uid).collection(memories_collection)
-    doc_refs = [memories_ref.document(mem_id) for mem_id in memory_ids]
-    doc_snapshots = db.get_all(doc_refs)
-
-    for doc_snapshot in doc_snapshots:
-        if not doc_snapshot.exists:
-            print(f"Memory {doc_snapshot.id} not found, skipping.")
-            continue
-
-        memory_data = doc_snapshot.to_dict()
-        current_level = memory_data.get('data_protection_level', 'standard')
-
-        if current_level == target_level:
-            continue
-
-        # Decrypt the data first (if needed) to get a clean slate.
-        plain_data = _prepare_memory_for_read(memory_data, uid)
-
-        plain_content = plain_data.get('content')
-        migrated_content = plain_content
-        if target_level == 'enhanced':
-            if isinstance(plain_content, str):
-                migrated_content = encryption.encrypt(plain_content, uid)
-
-        # Update the document with the migrated data and the new protection level.
-        update_data = {'data_protection_level': target_level, 'content': migrated_content}
-        batch.update(doc_snapshot.reference, update_data)
-
-    batch.commit()
-
-
-def migrate_memories(prev_uid: str, new_uid: str, app_id: str = None):
-    """
-    Migrate memories from one user to another.
-    If app_id is provided, only migrate memories related to that app.
-    """
-    print(f'Migrating memories from {prev_uid} to {new_uid}')
-
-    # Get source memories
-    prev_user_ref = db.collection(users_collection).document(prev_uid)
-    prev_memories_ref = prev_user_ref.collection(memories_collection)
-
-    # Apply app_id filter if provided
-    if app_id:
-        query = prev_memories_ref.where(filter=FieldFilter('app_id', '==', app_id))
-    else:
-        query = prev_memories_ref
-
-    # Get memories to migrate
-    memories_to_migrate = [doc.to_dict() for doc in query.stream()]
-
-    if not memories_to_migrate:
-        print(f'No memories to migrate for user {prev_uid}')
-        return 0
-
-    # Create batch for destination user
-    batch = db.batch()
-    new_user_ref = db.collection(users_collection).document(new_uid)
-    new_memories_ref = new_user_ref.collection(memories_collection)
-
-    # Add memories to batch
-    for memory in memories_to_migrate:
-        memory_ref = new_memories_ref.document(memory['id'])
-        batch.set(memory_ref, memory)
-
-    # Commit batch
-    batch.commit()
-    print(f'Migrated {len(memories_to_migrate)} memories from {prev_uid} to {new_uid}')
-    return len(memories_to_migrate)
+    item = items[0]
+    update_payload = build_update_expression({'reviewed': True, 'user_review': value})
+    if update_payload.get("UpdateExpression"):
+        table.update_item(Key={"pk": item["pk"], "sk": item["sk"]}, **update_payload)
