@@ -3,12 +3,12 @@ from typing import Optional
 from fastapi import APIRouter, Request, HTTPException, Form
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
-import firebase_admin.auth
 import requests
 
 from database.apps import get_app_by_id_db
 from database.redis_db import enable_app, increase_app_installs_count
 from utils.apps import is_user_app_enabled, get_is_user_paid_app, is_tester
+from utils.cognito import InvalidCognitoTokenError, get_cognito_uid, verify_cognito_jwt
 from models.app import App as AppModel, ActionType
 
 router = APIRouter(
@@ -102,22 +102,30 @@ async def oauth_authorize(
             "app_image": app.image,
             "state": state,
             "permissions": permissions,
-            "firebase_api_key": os.getenv("FIREBASE_API_KEY"),
-            "firebase_auth_domain": os.getenv("FIREBASE_AUTH_DOMAIN"),
-            "firebase_project_id": os.getenv("FIREBASE_PROJECT_ID"),
+            "cognito_domain": os.getenv("COGNITO_DOMAIN"),
+            "cognito_client_id": os.getenv("COGNITO_APP_CLIENT_ID"),
+            "cognito_redirect_uri": os.getenv("COGNITO_OAUTH_REDIRECT_URI"),
         },
     )
 
 
 @router.post("/v1/oauth/token")
-async def oauth_token(firebase_id_token: str = Form(...), app_id: str = Form(...), state: Optional[str] = Form(None)):
+async def oauth_token(
+    app_id: str = Form(...),
+    state: Optional[str] = Form(None),
+    cognito_id_token: Optional[str] = Form(None),
+    firebase_id_token: Optional[str] = Form(None),
+):
     try:
-        decoded_token = firebase_admin.auth.verify_id_token(firebase_id_token)
-        uid = decoded_token['uid']
-    except firebase_admin.auth.InvalidIdTokenError as e:
-        raise HTTPException(status_code=401, detail=f"Invalid Firebase ID token: {e}")
+        token = cognito_id_token or firebase_id_token
+        if not token:
+            raise HTTPException(status_code=401, detail="Missing Cognito ID token")
+        decoded_token = verify_cognito_jwt(token)
+        uid = get_cognito_uid(decoded_token)
+    except InvalidCognitoTokenError as e:
+        raise HTTPException(status_code=401, detail=f"Invalid Cognito ID token: {e}")
     except Exception as e:
-        raise HTTPException(status_code=401, detail=f"Error verifying Firebase ID token: {e}")
+        raise HTTPException(status_code=401, detail=f"Error verifying Cognito ID token: {e}")
 
     app_data = get_app_by_id_db(app_id)
     if not app_data:

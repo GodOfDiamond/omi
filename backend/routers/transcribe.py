@@ -21,7 +21,7 @@ from fastapi.websockets import WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 from websockets.exceptions import ConnectionClosed
 
-from firebase_admin.auth import InvalidIdTokenError
+from utils.cognito import InvalidCognitoTokenError
 
 import database.conversations as conversations_db
 import database.calendar_meetings as calendar_db
@@ -1495,8 +1495,11 @@ async def _stream_handler(
 
                 # Trigger realtime integrations (including mentor notifications)
                 from utils.app_integrations import trigger_realtime_integrations
+
                 try:
-                    await trigger_realtime_integrations(uid, [s.dict() for s in transcript_segments], current_conversation_id)
+                    await trigger_realtime_integrations(
+                        uid, [s.dict() for s in transcript_segments], current_conversation_id
+                    )
                 except Exception as e:
                     print(f"Error triggering realtime integrations: {e}", uid, session_id)
 
@@ -2062,7 +2065,7 @@ async def web_listen_handler(
     """
     WebSocket endpoint for web browser clients using first-message authentication.
 
-    First message must be: {"type": "auth", "token": "<firebase_token>"}
+    First message must be: {"type": "auth", "token": "<cognito_token>"}
     Response: {"type": "auth_response", "success": true/false}
     """
     print("web_listen_handler")
@@ -2087,7 +2090,7 @@ async def web_listen_handler(
     except ValueError as e:
         await websocket.close(code=1008, reason=str(e))
         return
-    except InvalidIdTokenError:
+    except InvalidCognitoTokenError:
         await websocket.send_json({"type": "auth_response", "success": False})
         await websocket.close(code=1008, reason="Invalid token")
         return

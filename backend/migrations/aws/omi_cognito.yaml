@@ -1,0 +1,111 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Cognito User Pool configuration for Omi OAuth (Google/Apple).
+
+Parameters:
+  UserPoolName:
+    Type: String
+    Default: omi-users
+  DomainPrefix:
+    Type: String
+    Default: omi-auth
+  CallbackURLs:
+    Type: CommaDelimitedList
+  LogoutURLs:
+    Type: CommaDelimitedList
+  GoogleClientId:
+    Type: String
+    Default: ""
+  GoogleClientSecret:
+    Type: String
+    Default: ""
+  AppleClientId:
+    Type: String
+    Default: ""
+  AppleTeamId:
+    Type: String
+    Default: ""
+  AppleKeyId:
+    Type: String
+    Default: ""
+  ApplePrivateKey:
+    Type: String
+    Default: ""
+
+Resources:
+  OmiUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Ref UserPoolName
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Schema:
+        - Name: email
+          Required: true
+        - Name: name
+          Required: false
+
+  OmiUserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref DomainPrefix
+      UserPoolId: !Ref OmiUserPool
+
+  OmiUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref OmiUserPool
+      AllowedOAuthFlows:
+        - code
+        - implicit
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthScopes:
+        - email
+        - openid
+        - profile
+      CallbackURLs: !Ref CallbackURLs
+      LogoutURLs: !Ref LogoutURLs
+      SupportedIdentityProviders:
+        - COGNITO
+        - Google
+        - SignInWithApple
+      GenerateSecret: false
+
+  GoogleIdentityProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Properties:
+      ProviderName: Google
+      ProviderType: Google
+      UserPoolId: !Ref OmiUserPool
+      ProviderDetails:
+        client_id: !Ref GoogleClientId
+        client_secret: !Ref GoogleClientSecret
+        authorize_scopes: "openid email profile"
+      AttributeMapping:
+        email: email
+        name: name
+
+  AppleIdentityProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Properties:
+      ProviderName: SignInWithApple
+      ProviderType: SignInWithApple
+      UserPoolId: !Ref OmiUserPool
+      ProviderDetails:
+        client_id: !Ref AppleClientId
+        team_id: !Ref AppleTeamId
+        key_id: !Ref AppleKeyId
+        private_key: !Ref ApplePrivateKey
+        authorize_scopes: "openid email name"
+      AttributeMapping:
+        email: email
+        name: name
+
+Outputs:
+  UserPoolId:
+    Value: !Ref OmiUserPool
+  UserPoolClientId:
+    Value: !Ref OmiUserPoolClient
+  UserPoolDomain:
+    Value: !Sub "${DomainPrefix}.auth.${AWS::Region}.amazoncognito.com"

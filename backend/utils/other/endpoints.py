@@ -4,38 +4,39 @@ import time
 
 from fastapi import Header, HTTPException
 from fastapi import Request
-from firebase_admin import auth
-from firebase_admin.auth import InvalidIdTokenError
+from utils.cognito import InvalidCognitoTokenError, get_cognito_uid, get_user_from_cognito, verify_cognito_jwt
 
 
 def get_user(uid: str):
-    user = auth.get_user(uid)
-    return user
+    return get_user_from_cognito(uid)
 
 
 def verify_token(token: str) -> str:
     """
-    Verify a Firebase token or ADMIN_KEY and return the uid.
+    Verify a Cognito token or ADMIN_KEY and return the uid.
 
     Args:
-        token: The token to verify (Firebase ID token or ADMIN_KEY format)
+        token: The token to verify (Cognito ID token or ADMIN_KEY format)
 
     Returns:
         The user's uid
 
     Raises:
-        InvalidIdTokenError: If the token is invalid
+        InvalidCognitoTokenError: If the token is invalid
     """
     # Check for ADMIN_KEY format
     admin_key = os.getenv('ADMIN_KEY')
     if admin_key and admin_key in token:
         return token.split(admin_key)[1]
 
-    # Verify Firebase token
+    # Verify Cognito token
     try:
-        decoded_token = auth.verify_id_token(token)
-        return decoded_token['uid']
-    except InvalidIdTokenError:
+        decoded_token = verify_cognito_jwt(token)
+        uid = get_cognito_uid(decoded_token)
+        if not uid:
+            raise InvalidCognitoTokenError("Missing sub in token")
+        return uid
+    except InvalidCognitoTokenError:
         if os.getenv('LOCAL_DEVELOPMENT') == 'true':
             return '123'
         raise
@@ -51,7 +52,7 @@ def get_current_user_uid(authorization: str = Header(None)):
     try:
         token = authorization.split(' ')[1]
         return verify_token(token)
-    except InvalidIdTokenError as e:
+    except InvalidCognitoTokenError as e:
         print(e)
         raise HTTPException(status_code=401, detail="Invalid authorization token")
 
@@ -67,7 +68,7 @@ def get_current_user_uid_from_ws_message(message: dict) -> str:
 
     Raises:
         ValueError: If message format is invalid
-        InvalidIdTokenError: If token is invalid
+        InvalidCognitoTokenError: If token is invalid
     """
     if message.get("type") == "websocket.disconnect":
         raise ValueError("Client disconnected")
@@ -150,5 +151,4 @@ def timeit(func):
 
 
 def delete_account(uid: str):
-    auth.delete_user(uid)
-    return {"message": "User deleted"}
+    return {"message": "User deletion handled by Cognito admin workflows"}

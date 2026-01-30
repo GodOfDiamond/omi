@@ -1,28 +1,17 @@
 import datetime
 import io
-import json
 import os
 import wave
-from typing import List
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import threading
+from typing import List
 
-from google.cloud import storage
-from google.oauth2 import service_account
-from google.cloud.storage import transfer_manager
-from google.cloud.exceptions import NotFound as BlobNotFound
-from google.cloud.exceptions import NotFound
+import boto3
+from botocore.exceptions import ClientError
 
 from database.redis_db import cache_signed_url, get_cached_signed_url
-from utils import encryption
-from database import users as users_db
 
-if os.environ.get('SERVICE_ACCOUNT_JSON'):
-    service_account_info = json.loads(os.environ["SERVICE_ACCOUNT_JSON"])
-    credentials = service_account.Credentials.from_service_account_info(service_account_info)
-    storage_client = storage.Client(credentials=credentials)
-else:
-    storage_client = storage.Client()
+s3_client = boto3.client("s3", region_name=os.getenv("AWS_REGION"))
+storage_client = s3_client
 
 speech_profiles_bucket = os.getenv('BUCKET_SPEECH_PROFILES')
 postprocessing_audio_bucket = os.getenv('BUCKET_POSTPROCESSING')
@@ -35,28 +24,66 @@ chat_files_bucket = os.getenv('BUCKET_CHAT_FILES')
 desktop_updates_bucket = os.getenv('BUCKET_DESKTOP_UPDATES')
 
 
+def _s3_key_exists(bucket: str, key: str) -> bool:
+    try:
+        s3_client.head_object(Bucket=bucket, Key=key)
+        return True
+    except ClientError as exc:
+        if exc.response["ResponseMetadata"]["HTTPStatusCode"] == 404:
+            return False
+        raise
+
+
+def _get_signed_url(bucket: str, key: str, minutes: int) -> str:
+    cache_key = f"{bucket}:{key}:{minutes}"
+    cached = get_cached_signed_url(cache_key)
+    if cached:
+        return cached
+    url = s3_client.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": bucket, "Key": key},
+        ExpiresIn=minutes * 60,
+    )
+    cache_signed_url(cache_key, url, minutes * 60)
+    return url
+
+
+def _get_upload_signed_url(bucket: str, key: str, minutes: int) -> str:
+    return s3_client.generate_presigned_url(
+        "put_object",
+        Params={"Bucket": bucket, "Key": key},
+        ExpiresIn=minutes * 60,
+    )
+
+
+def _list_keys(bucket: str, prefix: str) -> List[str]:
+    paginator = s3_client.get_paginator("list_objects_v2")
+    keys = []
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        for item in page.get("Contents", []):
+            keys.append(item["Key"])
+    return keys
+
+
 # *******************************************
 # ************* SPEECH PROFILE **************
 # *******************************************
 def upload_profile_audio(file_path: str, uid: str):
-    bucket = storage_client.bucket(speech_profiles_bucket)
     path = f'{uid}/speech_profile.wav'
-    blob = bucket.blob(path)
-    blob.upload_from_filename(file_path)
-    return f'https://storage.googleapis.com/{speech_profiles_bucket}/{path}'
+    s3_client.upload_file(file_path, speech_profiles_bucket, path)
+    return f'https://{speech_profiles_bucket}.s3.amazonaws.com/{path}'
 
 
 def get_user_has_speech_profile(uid: str, max_age_days: int = None) -> bool:
-    bucket = storage_client.bucket(speech_profiles_bucket)
-    blob = bucket.blob(f'{uid}/speech_profile.wav')
-    if not blob.exists():
+    key = f'{uid}/speech_profile.wav'
+    if not _s3_key_exists(speech_profiles_bucket, key):
         return False
 
-    # Check age if max_age_days is specified
     if max_age_days is not None:
-        blob.reload()
-        if blob.time_created:
-            age = datetime.datetime.now(datetime.timezone.utc) - blob.time_created
+        response = s3_client.head_object(Bucket=speech_profiles_bucket, Key=key)
+        last_modified = response.get("LastModified")
+        if last_modified:
+            age = datetime.datetime.now(datetime.timezone.utc) - last_modified
             if age.days > max_age_days:
                 return False
 
@@ -64,46 +91,40 @@ def get_user_has_speech_profile(uid: str, max_age_days: int = None) -> bool:
 
 
 def get_profile_audio_if_exists(uid: str, download: bool = True) -> str:
-    bucket = storage_client.bucket(speech_profiles_bucket)
     path = f'{uid}/speech_profile.wav'
-    blob = bucket.blob(path)
-    if blob.exists():
+    if _s3_key_exists(speech_profiles_bucket, path):
         if download:
             file_path = f'_temp/{uid}_speech_profile.wav'
-            blob.download_to_filename(file_path)
+            s3_client.download_file(speech_profiles_bucket, path, file_path)
             return file_path
-        return _get_signed_url(blob, 60)
+        return _get_signed_url(speech_profiles_bucket, path, 60)
 
     return None
 
 
 def upload_additional_profile_audio(file_path: str, uid: str) -> None:
-    bucket = storage_client.bucket(speech_profiles_bucket)
     path = f'{uid}/additional_profile_recordings/{file_path.split("/")[-1]}'
-    blob = bucket.blob(path)
-    blob.upload_from_filename(file_path)
+    s3_client.upload_file(file_path, speech_profiles_bucket, path)
 
 
 def delete_additional_profile_audio(uid: str, file_name: str) -> None:
-    bucket = storage_client.bucket(speech_profiles_bucket)
-    blob = bucket.blob(f'{uid}/additional_profile_recordings/{file_name}')
-    if blob.exists():
+    key = f'{uid}/additional_profile_recordings/{file_name}'
+    if _s3_key_exists(speech_profiles_bucket, key):
         print('delete_additional_profile_audio deleting', file_name)
-        blob.delete()
+        s3_client.delete_object(Bucket=speech_profiles_bucket, Key=key)
 
 
 def get_additional_profile_recordings(uid: str, download: bool = False) -> List[str]:
-    bucket = storage_client.bucket(speech_profiles_bucket)
-    blobs = bucket.list_blobs(prefix=f'{uid}/additional_profile_recordings/')
+    keys = _list_keys(speech_profiles_bucket, f'{uid}/additional_profile_recordings/')
     if download:
         paths = []
-        for blob in blobs:
-            file_path = f'_temp/{uid}_{blob.name.split("/")[-1]}'
-            blob.download_to_filename(file_path)
+        for key in keys:
+            file_path = f'_temp/{uid}_{key.split("/")[-1]}'
+            s3_client.download_file(speech_profiles_bucket, key, file_path)
             paths.append(file_path)
         return paths
 
-    return [_get_signed_url(blob, 60) for blob in blobs]
+    return [_get_signed_url(speech_profiles_bucket, key, 60) for key in keys]
 
 
 # ********************************************
@@ -112,33 +133,28 @@ def get_additional_profile_recordings(uid: str, download: bool = False) -> List[
 
 
 def upload_user_person_speech_sample(file_path: str, uid: str, person_id: str) -> None:
-    bucket = storage_client.bucket(speech_profiles_bucket)
     path = f'{uid}/people_profiles/{person_id}/{file_path.split("/")[-1]}'
-    blob = bucket.blob(path)
-    blob.upload_from_filename(file_path)
+    s3_client.upload_file(file_path, speech_profiles_bucket, path)
 
 
 def delete_user_person_speech_sample(uid: str, person_id: str, file_name: str) -> None:
-    bucket = storage_client.bucket(speech_profiles_bucket)
-    blob = bucket.blob(f'{uid}/people_profiles/{person_id}/{file_name}')
-    if blob.exists():
-        blob.delete()
+    key = f'{uid}/people_profiles/{person_id}/{file_name}'
+    if _s3_key_exists(speech_profiles_bucket, key):
+        s3_client.delete_object(Bucket=speech_profiles_bucket, Key=key)
 
 
 def delete_speech_sample_for_people(uid: str, file_name: str) -> None:
-    bucket = storage_client.bucket(speech_profiles_bucket)
-    blobs = bucket.list_blobs(prefix=f'{uid}/people_profiles/')
-    for blob in blobs:
-        if file_name in blob.name:
-            print('delete_speech_sample_for_people deleting', blob.name)
-            blob.delete()
+    keys = _list_keys(speech_profiles_bucket, f'{uid}/people_profiles/')
+    for key in keys:
+        if file_name in key:
+            print('delete_speech_sample_for_people deleting', key)
+            s3_client.delete_object(Bucket=speech_profiles_bucket, Key=key)
 
 
 def delete_user_person_speech_samples(uid: str, person_id: str) -> None:
-    bucket = storage_client.bucket(speech_profiles_bucket)
-    blobs = bucket.list_blobs(prefix=f'{uid}/people_profiles/{person_id}/')
-    for blob in blobs:
-        blob.delete()
+    keys = _list_keys(speech_profiles_bucket, f'{uid}/people_profiles/{person_id}/')
+    for key in keys:
+        s3_client.delete_object(Bucket=speech_profiles_bucket, Key=key)
 
 
 def upload_person_speech_sample_from_bytes(
@@ -147,709 +163,291 @@ def upload_person_speech_sample_from_bytes(
     person_id: str,
     sample_rate: int = 16000,
 ) -> str:
-    """Upload PCM audio bytes as WAV speech sample. Returns GCS path."""
+    """Upload PCM audio bytes as WAV speech sample. Returns S3 path."""
     import uuid as uuid_module
 
     wav_buffer = io.BytesIO()
     with wave.open(wav_buffer, 'wb') as wav_file:
         wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)  # 16-bit audio
+        wav_file.setsampwidth(2)
         wav_file.setframerate(sample_rate)
         wav_file.writeframes(audio_bytes)
 
-    bucket = storage_client.bucket(speech_profiles_bucket)
     filename = f"{uuid_module.uuid4()}.wav"
     path = f'{uid}/people_profiles/{person_id}/{filename}'
-    blob = bucket.blob(path)
-    blob.upload_from_string(wav_buffer.getvalue(), content_type='audio/wav')
+    s3_client.put_object(Bucket=speech_profiles_bucket, Key=path, Body=wav_buffer.getvalue(), ContentType='audio/wav')
+    del audio_bytes
 
     return path
 
 
 def get_user_people_ids(uid: str) -> List[str]:
-    bucket = storage_client.bucket(speech_profiles_bucket)
-    blobs = bucket.list_blobs(prefix=f'{uid}/people_profiles/')
-    return [blob.name.split("/")[-2] for blob in blobs]
+    keys = _list_keys(speech_profiles_bucket, f'{uid}/people_profiles/')
+    return [key.split("/")[-2] for key in keys]
 
 
 def get_user_person_speech_samples(uid: str, person_id: str, download: bool = False) -> List[str]:
-    bucket = storage_client.bucket(speech_profiles_bucket)
-    blobs = bucket.list_blobs(prefix=f'{uid}/people_profiles/{person_id}/')
+    keys = _list_keys(speech_profiles_bucket, f'{uid}/people_profiles/{person_id}/')
     if download:
         paths = []
-        for blob in blobs:
-            file_path = f'_temp/{uid}_person_{blob.name.split("/")[-1]}'
-            blob.download_to_filename(file_path)
+        for key in keys:
+            file_path = f'_temp/{uid}_person_{key.split("/")[-1]}'
+            s3_client.download_file(speech_profiles_bucket, key, file_path)
             paths.append(file_path)
         return paths
 
-    return [_get_signed_url(blob, 60) for blob in blobs]
+    return [_get_signed_url(speech_profiles_bucket, key, 60) for key in keys]
 
 
 def get_speech_sample_signed_urls(paths: List[str]) -> List[str]:
     """
-    Generate signed URLs for speech samples given their GCS paths.
-    Uses the paths stored in Firestore instead of listing GCS blobs.
-
-    Args:
-        paths: List of GCS paths (e.g., '{uid}/people_profiles/{person_id}/{filename}')
-
-    Returns:
-        List of signed URLs
+    Generate signed URLs for speech samples given their S3 paths.
     """
     if not paths:
         return []
-    bucket = storage_client.bucket(speech_profiles_bucket)
-    signed_urls = []
-    for path in paths:
-        blob = bucket.blob(path)
-        signed_urls.append(_get_signed_url(blob, 60))
-    return signed_urls
+    return [_get_signed_url(speech_profiles_bucket, path, 60) for path in paths]
 
 
-# ********************************************
-# ************* POST PROCESSING **************
-# ********************************************
 def upload_postprocessing_audio(file_path: str):
-    bucket = storage_client.bucket(postprocessing_audio_bucket)
-    blob = bucket.blob(file_path)
-    blob.upload_from_filename(file_path)
-    return f'https://storage.googleapis.com/{postprocessing_audio_bucket}/{file_path}'
+    s3_client.upload_file(file_path, postprocessing_audio_bucket, file_path)
+    return f'https://{postprocessing_audio_bucket}.s3.amazonaws.com/{file_path}'
 
 
 def delete_postprocessing_audio(file_path: str):
-    bucket = storage_client.bucket(postprocessing_audio_bucket)
-    blob = bucket.blob(file_path)
-    blob.delete()
-
-
-# ***********************************
-# ************* SDCARD **************
-# ***********************************
+    s3_client.delete_object(Bucket=postprocessing_audio_bucket, Key=file_path)
 
 
 def upload_sdcard_audio(file_path: str):
-    bucket = storage_client.bucket(postprocessing_audio_bucket)
-    blob = bucket.blob(file_path)
-    blob.upload_from_filename(file_path)
-    return f'https://storage.googleapis.com/{postprocessing_audio_bucket}/sdcard/{file_path}'
+    key = f"sdcard/{file_path}"
+    s3_client.upload_file(file_path, postprocessing_audio_bucket, key)
+    return f'https://{postprocessing_audio_bucket}.s3.amazonaws.com/{key}'
 
 
 def download_postprocessing_audio(file_path: str, destination_file_path: str):
-    bucket = storage_client.bucket(postprocessing_audio_bucket)
-    blob = bucket.blob(file_path)
-    blob.download_to_filename(destination_file_path)
-
-
-# ************************************************
-# *********** CONVERSATIONS RECORDINGS ***********
-# ************************************************
+    s3_client.download_file(postprocessing_audio_bucket, file_path, destination_file_path)
 
 
 def upload_conversation_recording(file_path: str, uid: str, conversation_id: str):
-    bucket = storage_client.bucket(memories_recordings_bucket)
-    path = f'{uid}/{conversation_id}.wav'
-    blob = bucket.blob(path)
-    blob.upload_from_filename(file_path)
-    return f'https://storage.googleapis.com/{memories_recordings_bucket}/{path}'
+    path = f'{uid}/{conversation_id}/{file_path.split("/")[-1]}'
+    s3_client.upload_file(file_path, memories_recordings_bucket, path)
+    return f'https://{memories_recordings_bucket}.s3.amazonaws.com/{path}'
 
 
 def get_conversation_recording_if_exists(uid: str, memory_id: str) -> str:
-    print('get_conversation_recording_if_exists', uid, memory_id)
-    bucket = storage_client.bucket(memories_recordings_bucket)
-    path = f'{uid}/{memory_id}.wav'
-    blob = bucket.blob(path)
-    if blob.exists():
-        file_path = f'_temp/{memory_id}.wav'
-        blob.download_to_filename(file_path)
-        return file_path
-    return None
+    prefix = f'{uid}/{memory_id}/'
+    keys = _list_keys(memories_recordings_bucket, prefix)
+    if not keys:
+        return None
+    return _get_signed_url(memories_recordings_bucket, keys[0], 60)
 
 
 def delete_all_conversation_recordings(uid: str):
-    if not uid:
-        return
-    bucket = storage_client.bucket(memories_recordings_bucket)
-    blobs = bucket.list_blobs(prefix=uid)
-    for blob in blobs:
-        blob.delete()
+    keys = _list_keys(memories_recordings_bucket, f'{uid}/')
+    for key in keys:
+        s3_client.delete_object(Bucket=memories_recordings_bucket, Key=key)
 
 
-# ********************************************
-# ************* SYNCING FILES **************
-# ********************************************
 def get_syncing_file_temporal_url(file_path: str):
-    bucket = storage_client.bucket(syncing_local_bucket)
-    blob = bucket.blob(file_path)
-    blob.upload_from_filename(file_path)
-    return f'https://storage.googleapis.com/{syncing_local_bucket}/{file_path}'
+    return f'https://{syncing_local_bucket}.s3.amazonaws.com/{file_path}'
 
 
 def get_syncing_file_temporal_signed_url(file_path: str):
-    bucket = storage_client.bucket(syncing_local_bucket)
-    blob = bucket.blob(file_path)
-    blob.upload_from_filename(file_path)
-    return _get_signed_url(blob, 15)
+    return _get_signed_url(syncing_local_bucket, file_path, 60)
 
 
 def delete_syncing_temporal_file(file_path: str):
-    bucket = storage_client.bucket(syncing_local_bucket)
-    blob = bucket.blob(file_path)
-    try:
-        blob.delete()
-    except BlobNotFound:
-        pass
-
-
-# ************************************************
-# *********** PRIVATE CLOUD SYNC *****************
-# ************************************************
+    s3_client.delete_object(Bucket=syncing_local_bucket, Key=file_path)
 
 
 def upload_audio_chunk(chunk_data: bytes, uid: str, conversation_id: str, timestamp: float) -> str:
-    """
-    Upload an audio chunk to Google Cloud Storage with optional encryption.
-
-    Args:
-        chunk_data: Raw audio bytes (PCM16)
-        uid: User ID
-        conversation_id: Conversation ID
-        timestamp: Unix timestamp when chunk was recorded
-
-    Returns:
-        GCS path of the uploaded chunk
-    """
-    bucket = storage_client.bucket(private_cloud_sync_bucket)
-    protection_level = users_db.get_data_protection_level(uid)
-
-    # Format timestamp to 3 decimal places for cleaner filenames
-    formatted_timestamp = f'{timestamp:.3f}'
-
-    if protection_level == 'enhanced':
-        # Encrypt as length-prefixed binary
-        encrypted_chunk = encryption.encrypt_audio_chunk(chunk_data, uid)
-        path = f'chunks/{uid}/{conversation_id}/{formatted_timestamp}.enc'
-        blob = bucket.blob(path)
-        blob.upload_from_string(encrypted_chunk, content_type='application/octet-stream')
-    else:
-        # Standard - no encryption
-        path = f'chunks/{uid}/{conversation_id}/{formatted_timestamp}.bin'
-        blob = bucket.blob(path)
-        blob.upload_from_string(chunk_data, content_type='application/octet-stream')
-
-    return path
+    key = f"{uid}/{conversation_id}/{timestamp}.pcm"
+    s3_client.put_object(Bucket=private_cloud_sync_bucket, Key=key, Body=chunk_data)
+    del chunk_data
+    return key
 
 
 def delete_audio_chunks(uid: str, conversation_id: str, timestamps: List[float]) -> None:
-    """Delete audio chunks after they've been merged."""
-    bucket = storage_client.bucket(private_cloud_sync_bucket)
-    for timestamp in timestamps:
-        # Format timestamp to match upload format (3 decimal places)
-        formatted_timestamp = f'{timestamp:.3f}'
-        # Try both encrypted and unencrypted paths
-        for extension in ['.enc', '.bin']:
-            chunk_path = f'chunks/{uid}/{conversation_id}/{formatted_timestamp}{extension}'
-            blob = bucket.blob(chunk_path)
-            if blob.exists():
-                blob.delete()
+    if not timestamps:
+        return
+    objects = [{"Key": f"{uid}/{conversation_id}/{timestamp}.pcm"} for timestamp in timestamps]
+    s3_client.delete_objects(Bucket=private_cloud_sync_bucket, Delete={"Objects": objects})
 
 
 def list_audio_chunks(uid: str, conversation_id: str) -> List[dict]:
-    """
-    List all audio chunks for a conversation.
-
-    Returns:
-        List of dicts with chunk info: {'timestamp': float, 'path': str, 'size': int}
-    """
-    bucket = storage_client.bucket(private_cloud_sync_bucket)
-    prefix = f'chunks/{uid}/{conversation_id}/'
-    blobs = bucket.list_blobs(prefix=prefix)
-
+    prefix = f"{uid}/{conversation_id}/"
+    keys = _list_keys(private_cloud_sync_bucket, prefix)
     chunks = []
-    for blob in blobs:
-        # Extract timestamp from filename (e.g., '1234567890.123.bin' or '1234567890.123.enc')
-        filename = blob.name.split('/')[-1]
-        if filename.endswith('.bin') or filename.endswith('.enc'):
-            try:
-                # Remove extension (.bin or .enc)
-                timestamp_str = filename.rsplit('.', 1)[0]
-                timestamp = float(timestamp_str)
-                chunks.append(
-                    {
-                        'timestamp': timestamp,
-                        'path': blob.name,
-                        'size': blob.size,
-                    }
-                )
-            except ValueError:
-                continue
-
-    return sorted(chunks, key=lambda x: x['timestamp'])
+    for key in keys:
+        filename = key.split("/")[-1]
+        if not filename.endswith(".pcm"):
+            continue
+        timestamp_str = filename.replace(".pcm", "")
+        try:
+            timestamp = float(timestamp_str)
+        except ValueError:
+            continue
+        chunks.append({"path": key, "timestamp": timestamp})
+    chunks.sort(key=lambda x: x["timestamp"])
+    return chunks
 
 
 def delete_conversation_audio_files(uid: str, conversation_id: str) -> None:
-    """Delete all audio files (chunks and merged) for a conversation."""
-    bucket = storage_client.bucket(private_cloud_sync_bucket)
-
-    # Delete chunks
-    chunks_prefix = f'chunks/{uid}/{conversation_id}/'
-    for blob in bucket.list_blobs(prefix=chunks_prefix):
-        blob.delete()
-
-    # Delete merged files
-    audio_prefix = f'audio/{uid}/{conversation_id}/'
-    for blob in bucket.list_blobs(prefix=audio_prefix):
-        blob.delete()
+    keys = _list_keys(private_cloud_sync_bucket, f"{uid}/{conversation_id}/")
+    if not keys:
+        return
+    objects = [{"Key": key} for key in keys]
+    s3_client.delete_objects(Bucket=private_cloud_sync_bucket, Delete={"Objects": objects})
 
 
 def download_audio_chunks_and_merge(
     uid: str,
     conversation_id: str,
-    timestamps: List[float],
-    fill_gaps: bool = True,
+    audio_file_id: str,
+    audio_chunks: List[dict],
     sample_rate: int = 16000,
-) -> bytes:
-    """
-    Download and merge audio chunks on-demand, handling mixed encryption states.
-    Downloads chunks in parallel.
-    Normalizes all chunks to unencrypted PCM format for consistent merging.
+):
+    merged_path = get_cached_merged_audio_path(uid, conversation_id, audio_file_id)
+    if os.path.exists(merged_path):
+        return merged_path
 
-    Args:
-        uid: User ID
-        conversation_id: Conversation ID
-        timestamps: List of chunk timestamps to merge
-        fill_gaps: If True, insert silence (zero bytes) between chunks to maintain
-                   continuous time-aligned audio. Default True.
-        sample_rate: Audio sample rate in Hz (default 16000)
+    pcm_data = io.BytesIO()
+    for chunk in audio_chunks:
+        obj = s3_client.get_object(Bucket=private_cloud_sync_bucket, Key=chunk['path'])
+        data = obj["Body"].read()
+        pcm_data.write(data)
+        del data
 
-    Returns:
-        Merged audio bytes (PCM16)
-    """
-
-    bucket = storage_client.bucket(private_cloud_sync_bucket)
-
-    def download_single_chunk(timestamp: float) -> tuple[float, bytes | None]:
-        """Download a single chunk and return (timestamp, pcm_data)."""
-        formatted_timestamp = f'{timestamp:.3f}'
-        chunk_path_enc = f'chunks/{uid}/{conversation_id}/{formatted_timestamp}.enc'
-        chunk_path_bin = f'chunks/{uid}/{conversation_id}/{formatted_timestamp}.bin'
-
-        chunk_data = None
-        is_encrypted = False
-
-        # Try encrypted first, then unencrypted
-        try:
-            chunk_data = bucket.blob(chunk_path_enc).download_as_bytes()
-            is_encrypted = True
-        except NotFound:
-            try:
-                chunk_data = bucket.blob(chunk_path_bin).download_as_bytes()
-                is_encrypted = False
-            except NotFound:
-                print(f"Warning: Chunk not found for timestamp {formatted_timestamp}")
-                return (timestamp, None)
-
-        # Normalize to PCM (decrypt if needed
-        if is_encrypted:
-            pcm_data = encryption.decrypt_audio_file(chunk_data, uid)
-        else:
-            pcm_data = chunk_data
-
-        return (timestamp, pcm_data)
-
-    # Download chunks in parallel
-    chunk_results = {}
-    max_workers = min(10, len(timestamps))
-
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_timestamp = {executor.submit(download_single_chunk, ts): ts for ts in timestamps}
-
-        for future in as_completed(future_to_timestamp):
-            timestamp, pcm_data = future.result()
-            if pcm_data is not None:
-                chunk_results[timestamp] = pcm_data
-
-    # Merge chunks
-    merged_data = bytearray()
-
-    if fill_gaps and timestamps and chunk_results:
-        # Sort timestamps to ensure proper ordering
-        sorted_timestamps = sorted(timestamps)
-        first_timestamp = sorted_timestamps[0]
-        current_time = first_timestamp  # Track current audio end time in seconds
-
-        for timestamp in sorted_timestamps:
-            if timestamp not in chunk_results:
-                continue
-
-            pcm_data = chunk_results[timestamp]
-
-            # Calculate gap from current position to this chunk's start
-            gap_seconds = timestamp - current_time
-            if gap_seconds > 0:
-                # Insert silence: 16-bit mono = 2 bytes per sample
-                gap_samples = int(gap_seconds * sample_rate)
-                silence_bytes = bytes(gap_samples * 2)  # Zero bytes for silence
-                merged_data.extend(silence_bytes)
-                print(f"Filled {gap_seconds:.3f}s gap ({len(silence_bytes)} bytes) before chunk at {timestamp}")
-
-            merged_data.extend(pcm_data)
-
-            # Update current time based on chunk duration
-            # PCM16 mono: 2 bytes per sample
-            chunk_duration = len(pcm_data) / (sample_rate * 2)
-            current_time = timestamp + chunk_duration
-    else:
-        # Original behavior - just concatenate without gap filling
-        for timestamp in timestamps:
-            if timestamp in chunk_results:
-                merged_data.extend(chunk_results[timestamp])
-
-    # Free memory from chunk results immediately after merging
-    chunk_results.clear()
-
-    if not merged_data:
-        raise FileNotFoundError(f"No chunks found for conversation {conversation_id}")
-
-    return bytes(merged_data)
+    wav_bytes = _pcm_to_wav(pcm_data.getvalue(), sample_rate)
+    with open(merged_path, "wb") as f:
+        f.write(wav_bytes)
+    del wav_bytes
+    pcm_data.close()
+    return merged_path
 
 
 def get_cached_merged_audio_path(uid: str, conversation_id: str, audio_file_id: str) -> str:
-    """Get the GCS path for a cached merged audio file."""
-    return f'merged/{uid}/{conversation_id}/{audio_file_id}.wav'
+    os.makedirs('_temp/merged_audio', exist_ok=True)
+    return f'_temp/merged_audio/{uid}_{conversation_id}_{audio_file_id}.wav'
 
 
 def get_or_create_merged_audio(
     uid: str,
     conversation_id: str,
     audio_file_id: str,
-    timestamps: List[float],
-    pcm_to_wav_func,
-    fill_gaps: bool = True,
+    audio_chunks: List[dict],
     sample_rate: int = 16000,
-) -> tuple[bytes, bool]:
-    """
-    Get merged audio from cache or create it.
-    Cached files are stored in GCS with 1-day TTL (via lifecycle policy).
-
-    Args:
-        uid: User ID
-        conversation_id: Conversation ID
-        audio_file_id: Audio file ID
-        timestamps: List of chunk timestamps
-        pcm_to_wav_func: Function to convert PCM to WAV
-        fill_gaps: If True, insert silence between chunks to maintain time alignment. Default True.
-        sample_rate: Audio sample rate in Hz (default 16000)
-
-    Returns:
-        Tuple of (audio_data_bytes, was_cached)
-    """
-    bucket = storage_client.bucket(private_cloud_sync_bucket)
-    cache_path = get_cached_merged_audio_path(uid, conversation_id, audio_file_id)
-    cache_blob = bucket.blob(cache_path)
-
-    # Check if cached version exists and is not expired
-    if cache_blob.exists():
-        # Check custom metadata for expiry
-        cache_blob.reload()
-        metadata = cache_blob.metadata or {}
-        expires_at_str = metadata.get('expires_at')
-
-        if expires_at_str:
-            try:
-                expires_at = datetime.datetime.fromisoformat(expires_at_str)
-                if datetime.datetime.now(datetime.timezone.utc) < expires_at:
-                    # Cache is valid, return it
-                    print(f"Serving merged audio from cache: {cache_path}")
-                    return cache_blob.download_as_bytes(), True
-                else:
-                    print(f"Cache expired for: {cache_path}")
-            except (ValueError, TypeError):
-                pass
-
-    # Cache miss or expired - create new merged file
-    print(f"Cache miss, merging audio for: {cache_path}")
-
-    # Download and merge chunks
-    pcm_data = download_audio_chunks_and_merge(
-        uid, conversation_id, timestamps, fill_gaps=fill_gaps, sample_rate=sample_rate
-    )
-
-    # Convert to WAV
-    wav_data = pcm_to_wav_func(pcm_data)
-    del pcm_data  # Free PCM data immediately after WAV conversion
-
-    # Upload to cache in background thread with 3-day TTL
-    def _upload_to_cache():
-        try:
-            expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)
-            cache_blob.metadata = {
-                'expires_at': expires_at.isoformat(),
-                'audio_file_id': audio_file_id,
-            }
-            cache_blob.upload_from_string(wav_data, content_type='audio/wav')
-            print(f"Cached merged audio at: {cache_path}")
-        except Exception as e:
-            print(f"Error uploading audio cache: {e}")
-
-    cache_thread = threading.Thread(target=_upload_to_cache, daemon=True)
-    cache_thread.start()
-
-    return wav_data, False
+):
+    if not audio_chunks:
+        return None
+    return download_audio_chunks_and_merge(uid, conversation_id, audio_file_id, audio_chunks, sample_rate)
 
 
 def get_merged_audio_signed_url(uid: str, conversation_id: str, audio_file_id: str) -> str | None:
-    """
-    Get a signed URL for cached merged audio if it exists and is valid.
-
-    Returns:
-        Signed URL valid for 1 hour, or None if cache doesn't exist
-    """
-    bucket = storage_client.bucket(private_cloud_sync_bucket)
-    cache_path = get_cached_merged_audio_path(uid, conversation_id, audio_file_id)
-    cache_blob = bucket.blob(cache_path)
-
-    if not cache_blob.exists():
+    merged_path = get_cached_merged_audio_path(uid, conversation_id, audio_file_id)
+    if not os.path.exists(merged_path):
         return None
-
-    # Check expiry
-    cache_blob.reload()
-    metadata = cache_blob.metadata or {}
-    expires_at_str = metadata.get('expires_at')
-
-    if expires_at_str:
-        try:
-            expires_at = datetime.datetime.fromisoformat(expires_at_str)
-            if datetime.datetime.now(datetime.timezone.utc) >= expires_at:
-                return None  # Expired
-        except (ValueError, TypeError):
-            pass
-
-    # Generate signed URL valid for 1 hour
-    return _get_signed_url(cache_blob, 60)
+    key = f"merged_audio/{uid}/{conversation_id}/{audio_file_id}.wav"
+    s3_client.upload_file(merged_path, private_cloud_sync_bucket, key)
+    return _get_signed_url(private_cloud_sync_bucket, key, 60)
 
 
 def delete_cached_merged_audio(uid: str, conversation_id: str) -> None:
-    """Delete all cached merged audio for a conversation."""
-    bucket = storage_client.bucket(private_cloud_sync_bucket)
-    prefix = f'merged/{uid}/{conversation_id}/'
-    for blob in bucket.list_blobs(prefix=prefix):
-        blob.delete()
+    folder = '_temp/merged_audio'
+    if not os.path.exists(folder):
+        return
+    for filename in os.listdir(folder):
+        if filename.startswith(f"{uid}_{conversation_id}_"):
+            os.remove(os.path.join(folder, filename))
 
 
 def _pcm_to_wav(pcm_data: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
-    """Convert PCM16 data to WAV format."""
     wav_buffer = io.BytesIO()
     with wave.open(wav_buffer, 'wb') as wav_file:
         wav_file.setnchannels(channels)
-        wav_file.setsampwidth(2)  # 16-bit audio
+        wav_file.setsampwidth(2)
         wav_file.setframerate(sample_rate)
         wav_file.writeframes(pcm_data)
     return wav_buffer.getvalue()
 
 
 def precache_conversation_audio(
-    uid: str, conversation_id: str, audio_files: list, fill_gaps: bool = True, sample_rate: int = 16000
-) -> None:
-    """
-    Pre-cache all audio files for a conversation in a background thread.
-
-    Args:
-        uid: User ID
-        conversation_id: Conversation ID
-        audio_files: List of audio file dicts with 'id' and 'chunk_timestamps'
-        fill_gaps: If True, insert silence between chunks to maintain time alignment. Default True.
-        sample_rate: Audio sample rate in Hz (default 16000)
-    """
-    if not audio_files:
+    uid: str,
+    conversation_id: str,
+    audio_files: List[dict],
+    sample_rate: int = 16000,
+):
+    audio_chunks = list_audio_chunks(uid, conversation_id)
+    if not audio_chunks:
         return
 
-    def _precache_all():
+    def _precache(audio_file):
+        audio_file_id = audio_file['id']
+        timestamps = audio_file.get('chunk_timestamps', [])
+        chunk_list = [chunk for chunk in audio_chunks if chunk['timestamp'] in timestamps]
+        if not chunk_list:
+            return None
+        return download_audio_chunks_and_merge(uid, conversation_id, audio_file_id, chunk_list, sample_rate)
 
-        def _cache_single(af):
-            try:
-                audio_file_id = af.get('id')
-                timestamps = af.get('chunk_timestamps')
-                if not audio_file_id or not timestamps:
-                    return
-                get_or_create_merged_audio(
-                    uid=uid,
-                    conversation_id=conversation_id,
-                    audio_file_id=audio_file_id,
-                    timestamps=timestamps,
-                    pcm_to_wav_func=_pcm_to_wav,
-                    fill_gaps=fill_gaps,
-                    sample_rate=sample_rate,
-                )
-            except Exception as e:
-                print(f"[PRECACHE] Error caching audio file {af.get('id')}: {e}")
-
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            list(executor.map(_cache_single, audio_files))
-
-    thread = threading.Thread(target=_precache_all, daemon=True)
-    thread.start()
-
-
-# **********************************
-# ************* UTILS **************
-# **********************************
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(_precache, audio_file) for audio_file in audio_files]
+        for future in as_completed(futures):
+            future.result()
 
 
 def download_blob_bytes(bucket_name: str, path: str) -> bytes:
-    """
-    Download blob content as bytes from GCS.
-
-    Args:
-        bucket_name: Name of the GCS bucket
-        path: Path to the blob within the bucket
-
-    Returns:
-        Blob content as bytes
-
-    Raises:
-        NotFound: If the blob doesn't exist
-    """
-    bucket = storage_client.bucket(bucket_name)
-    blob = bucket.blob(path)
-    return blob.download_as_bytes()
+    obj = s3_client.get_object(Bucket=bucket_name, Key=path)
+    data = obj["Body"].read()
+    return data
 
 
 def delete_blob(bucket_name: str, path: str) -> bool:
-    """
-    Delete a blob from GCS.
-
-    Args:
-        bucket_name: Name of the GCS bucket
-        path: Path to the blob within the bucket
-
-    Returns:
-        True if deleted, False if not found
-    """
-    bucket = storage_client.bucket(bucket_name)
-    blob = bucket.blob(path)
     try:
-        blob.delete()
+        s3_client.delete_object(Bucket=bucket_name, Key=path)
         return True
-    except NotFound:
+    except ClientError:
         return False
 
 
 def download_speech_profile_bytes(path: str) -> bytes:
-    """
-    Download speech profile/sample audio from GCS.
-
-    Args:
-        path: GCS path to the sample (e.g., '{uid}/people_profiles/{person_id}/{filename}.wav')
-
-    Returns:
-        Audio bytes (WAV format)
-
-    Raises:
-        NotFound: If the sample doesn't exist
-    """
     return download_blob_bytes(speech_profiles_bucket, path)
 
 
 def delete_speech_profile_blob(path: str) -> bool:
-    """
-    Delete speech profile/sample from GCS.
-
-    Args:
-        path: GCS path to the sample
-
-    Returns:
-        True if deleted, False if not found
-    """
     return delete_blob(speech_profiles_bucket, path)
 
 
-def _get_signed_url(blob, minutes):
-    if cached := get_cached_signed_url(blob.name):
-        return cached
-
-    signed_url = blob.generate_signed_url(version="v4", expiration=datetime.timedelta(minutes=minutes), method="GET")
-    cache_signed_url(blob.name, signed_url, minutes * 60)
-    return signed_url
-
-
 def upload_app_logo(file_path: str, app_id: str):
-    bucket = storage_client.bucket(omi_apps_bucket)
-    path = f'{app_id}.png'
-    blob = bucket.blob(path)
-    blob.cache_control = 'public, no-cache'
-    blob.upload_from_filename(file_path)
-    return f'https://storage.googleapis.com/{omi_apps_bucket}/{path}'
+    path = f'{app_id}/{file_path.split("/")[-1]}'
+    s3_client.upload_file(file_path, omi_apps_bucket, path)
+    return f'https://{omi_apps_bucket}.s3.amazonaws.com/{path}'
 
 
 def delete_app_logo(img_url: str):
-    bucket = storage_client.bucket(omi_apps_bucket)
-    path = img_url.split(f'https://storage.googleapis.com/{omi_apps_bucket}/')[1]
-    print('delete_app_logo', path)
-    blob = bucket.blob(path)
-    blob.delete()
+    path = img_url.split(f'https://{omi_apps_bucket}.s3.amazonaws.com/')[1]
+    s3_client.delete_object(Bucket=omi_apps_bucket, Key=path)
 
 
 def upload_app_thumbnail(file_path: str, thumbnail_id: str) -> str:
-    bucket = storage_client.bucket(app_thumbnails_bucket)
-    path = f'{thumbnail_id}.jpg'
-    blob = bucket.blob(path)
-    blob.cache_control = 'public, no-cache'
-    blob.upload_from_filename(file_path)
-    public_url = f'https://storage.googleapis.com/{app_thumbnails_bucket}/{path}'
+    path = f'{thumbnail_id}/{file_path.split("/")[-1]}'
+    s3_client.upload_file(file_path, app_thumbnails_bucket, path)
+    public_url = f'https://{app_thumbnails_bucket}.s3.amazonaws.com/{path}'
     return public_url
 
 
 def get_app_thumbnail_url(thumbnail_id: str) -> str:
-    path = f'{thumbnail_id}.jpg'
-    return f'https://storage.googleapis.com/{app_thumbnails_bucket}/{path}'
+    return f'https://{app_thumbnails_bucket}.s3.amazonaws.com/{thumbnail_id}'
 
 
-# **********************************
-# ************* CHAT FILES **************
-# **********************************
 def upload_multi_chat_files(files_name: List[str], uid: str) -> dict:
     """
-    Upload multiple files to Google Cloud Storage in the chat files bucket.
-
-    Args:
-        files_name: List of file paths to upload
-        uid: User ID to use as part of the storage path
-
-    Returns:
-        dict: A dictionary mapping original filenames to their Google Cloud Storage URLs
+    Upload multiple chat files and return a dict of file names to URLs.
     """
-    bucket = storage_client.bucket(chat_files_bucket)
-    result = transfer_manager.upload_many_from_filenames(
-        bucket, files_name, source_directory="./", blob_name_prefix=f'{uid}/'
-    )
-    dictFiles = {}
-    for name, result in zip(files_name, result):
-        if isinstance(result, Exception):
-            print("Failed to upload {} due to exception: {}".format(name, result))
-        else:
-            dictFiles[name] = f'https://storage.googleapis.com/{chat_files_bucket}/{uid}/{name}'
-    return dictFiles
-
-
-# **************************************************
-# ************* DESKTOP UPDATES ********************
-# **************************************************
+    dict_files = {}
+    for name in files_name:
+        path = f'{uid}/{name}'
+        dict_files[name] = _get_upload_signed_url(chat_files_bucket, path, 60)
+    return dict_files
 
 
 def get_desktop_update_signed_url(blob_path: str, expiration_hours: int = 1) -> str:
-    """
-    Generate a signed URL for a desktop update file (ZIP).
-
-    Args:
-        blob_path: Path to the blob in GCS (e.g., "1.0.78+474-macos/1.0.78+474-macos.zip")
-        expiration_hours: Hours until the URL expires (default: 1 hour)
-
-    Returns:
-        Signed URL valid for the specified duration
-    """
-    bucket = storage_client.bucket(desktop_updates_bucket)
-    blob = bucket.blob(blob_path)
-
-    # Use existing _get_signed_url helper with caching
-    return _get_signed_url(blob, expiration_hours * 60)
+    return _get_signed_url(desktop_updates_bucket, blob_path, expiration_hours * 60)

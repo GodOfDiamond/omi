@@ -16,6 +16,7 @@ attrs==24.1.0
 audioread==3.0.1
 av==12.0.0
 backoff==2.2.1
+boto3==1.35.36
 blinker==1.8.2
 CacheControl==0.14.0
 cachetools==5.4.0
@@ -175,6 +176,7 @@ PyOgg @ git+https://github.com/TeamPyOgg/PyOgg@6871a4f234e8a3a346c4874a12509bfa0
 pyparsing==3.1.2
 python-dateutil==2.9.0.post0
 python-dotenv==1.0.1
+python-jose==3.3.0
 python-multipart==0.0.9
 python-slugify==8.0.4
 python-ulid==3.0.0

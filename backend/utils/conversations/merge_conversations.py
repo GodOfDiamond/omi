@@ -344,7 +344,6 @@ def _copy_audio_chunks_for_merge(
     Returns:
         List of AudioFile objects
     """
-    bucket = storage_client.bucket(private_cloud_sync_bucket)
     has_chunks = False
 
     for conv in conversations:
@@ -358,12 +357,13 @@ def _copy_audio_chunks_for_merge(
                 original_ts = chunk['timestamp']
 
                 # Determine extension from original path
-                ext = 'enc' if chunk['path'].endswith('.enc') else 'bin'
-
                 # Copy to new path with same timestamp (it's absolute Unix time)
-                new_path = f'chunks/{uid}/{new_conversation_id}/{original_ts:.3f}.{ext}'
-                source_blob = bucket.blob(chunk['path'])
-                bucket.copy_blob(source_blob, bucket, new_path)
+                new_path = f'{uid}/{new_conversation_id}/{original_ts}.pcm'
+                storage_client.copy_object(
+                    Bucket=private_cloud_sync_bucket,
+                    CopySource={"Bucket": private_cloud_sync_bucket, "Key": chunk['path']},
+                    Key=new_path,
+                )
 
         except Exception as e:
             print(f"Error copying chunks for {conv_id}: {e}")

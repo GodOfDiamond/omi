@@ -5,11 +5,24 @@ import zlib
 from datetime import datetime, timedelta, timezone
 from typing import List, Tuple, Optional, Dict, Any
 
-from google.cloud import firestore
-from google.cloud.firestore_v1 import FieldFilter
+from boto3.dynamodb.conditions import Attr, Key
 
 import utils.other.hume as hume
-from database import users as users_db
+from database.dynamodb_client import (
+    build_conversation_key,
+    build_conversation_sk,
+    build_photo_key,
+    build_photo_sk,
+    build_user_pk,
+    build_update_expression,
+    coerce_datetime_fields,
+    convert_decimals,
+    get_table,
+    query_by_prefix,
+    query_gsi,
+    to_epoch_seconds,
+    to_iso_datetime,
+)
 from models.conversation import (
     ConversationPhoto,
     PostProcessingStatus,
@@ -19,11 +32,12 @@ from models.conversation import (
 )
 from models.transcript_segment import TranscriptSegment
 from utils import encryption
-from ._client import db
 from .helpers import set_data_protection_level, prepare_for_write, prepare_for_read, with_photos
 from utils.other.storage import list_audio_chunks
 
 conversations_collection = 'conversations'
+conversation_date_fields = ['created_at', 'started_at', 'finished_at', 'updated_at']
+table = get_table()
 
 
 def _ensure_timezone_aware(dt: datetime) -> datetime:
@@ -34,6 +48,96 @@ def _ensure_timezone_aware(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def _normalize_conversation_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    normalized = convert_decimals(item)
+    for field in ['pk', 'sk', 'gsi_pk', 'gsi_sk', 'entity_type', 'created_at_ts']:
+        normalized.pop(field, None)
+    return coerce_datetime_fields(normalized, conversation_date_fields)
+
+
+def _normalize_photo_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    normalized = convert_decimals(item)
+    for field in ['pk', 'sk', 'entity_type']:
+        normalized.pop(field, None)
+    return normalized
+
+
+def _conversation_index_item(uid: str, conversation_id: str) -> Optional[Dict[str, Any]]:
+    response = query_gsi(
+        table,
+        index_name="gsi_conversation_id",
+        pk_value=f"CONV#{conversation_id}",
+    )
+    items = [item for item in response.get("Items", []) if item.get("pk") == build_user_pk(uid)]
+    return items[0] if items else None
+
+
+def _prepare_datetime_fields(data: Dict[str, Any]) -> Dict[str, Any]:
+    for field in conversation_date_fields:
+        if field in data:
+            iso_value = to_iso_datetime(data.get(field))
+            if iso_value:
+                data[field] = iso_value
+    return data
+
+
+def _conversation_key_from_id(uid: str, conversation_id: str) -> Optional[Dict[str, str]]:
+    item = _conversation_index_item(uid, conversation_id)
+    if not item:
+        return None
+    return {"pk": item["pk"], "sk": item["sk"]}
+
+
+def _query_conversations(
+    uid: str,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    filter_expression=None,
+    scan_forward: bool = False,
+    limit: int = 100,
+    offset: int = 0,
+):
+    pk = build_user_pk(uid)
+    start_ts = to_epoch_seconds(start_date) if start_date else None
+    end_ts = to_epoch_seconds(end_date) if end_date else None
+    if start_ts is not None or end_ts is not None:
+        if start_ts is None:
+            start_ts = 0
+        if end_ts is None:
+            end_ts = int(datetime.now(timezone.utc).timestamp())
+        start_key = build_conversation_sk(start_ts, "")
+        end_key = build_conversation_sk(end_ts, "zzz")
+        key_expression = Key("pk").eq(pk) & Key("sk").between(start_key, end_key)
+        query_kwargs = {
+            "KeyConditionExpression": key_expression,
+            "ScanIndexForward": scan_forward,
+        }
+    else:
+        query_kwargs = {
+            "KeyConditionExpression": Key("pk").eq(pk) & Key("sk").begins_with("CONV#"),
+            "ScanIndexForward": scan_forward,
+        }
+
+    if filter_expression is not None:
+        query_kwargs["FilterExpression"] = filter_expression
+
+    items: List[Dict[str, Any]] = []
+    last_key = None
+    target_count = limit + offset
+
+    while True:
+        if last_key:
+            query_kwargs["ExclusiveStartKey"] = last_key
+        response = table.query(**query_kwargs)
+        items.extend(response.get("Items", []))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key or len(items) >= target_count:
+            break
+
+    sliced = items[offset : offset + limit]
+    return [_normalize_conversation_item(item) for item in sliced]
 
 
 # *********************************
@@ -137,11 +241,10 @@ def _prepare_photo_for_read(photo_data: Optional[Dict[str, Any]], uid: str) -> O
 
 @prepare_for_read(decrypt_func=_prepare_photo_for_read)
 def get_conversation_photos(uid: str, conversation_id: str):
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    photos_ref = conversation_ref.collection('photos')
-    photos = [doc.to_dict() for doc in photos_ref.stream()]
-    return photos
+    pk = build_user_pk(uid)
+    response = query_by_prefix(table, pk, build_photo_sk(conversation_id, ""))
+    photos = [doc for doc in response.get("Items", [])]
+    return [_normalize_photo_item(photo) for photo in photos]
 
 
 # *****************************
@@ -157,18 +260,33 @@ def upsert_conversation(uid: str, conversation_data: dict):
     if 'photos' in conversation_data:
         del conversation_data['photos']
 
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_data['id'])
-    conversation_ref.set(conversation_data)
+    created_at_ts = to_epoch_seconds(conversation_data.get('created_at')) or int(datetime.now(timezone.utc).timestamp())
+    conversation_id = conversation_data['id']
+    item = copy.deepcopy(conversation_data)
+    item['pk'] = build_user_pk(uid)
+    item['sk'] = build_conversation_sk(created_at_ts, conversation_id)
+    item['gsi_pk'] = f"CONV#{conversation_id}"
+    item['gsi_sk'] = build_user_pk(uid)
+    item['entity_type'] = 'conversation'
+    item['created_at_ts'] = created_at_ts
+    item['created_at'] = to_iso_datetime(conversation_data.get('created_at')) or datetime.now(timezone.utc).isoformat()
+    item['started_at'] = to_iso_datetime(conversation_data.get('started_at'))
+    item['finished_at'] = to_iso_datetime(conversation_data.get('finished_at'))
+    item['updated_at'] = to_iso_datetime(conversation_data.get('updated_at'))
+    structured = conversation_data.get('structured', {})
+    if isinstance(structured, dict):
+        item['structured_category'] = structured.get('category')
+    table.put_item(Item=item)
+    item.clear()
 
 
 @prepare_for_read(decrypt_func=_prepare_conversation_for_read)
 @with_photos(get_conversation_photos)
 def get_conversation(uid, conversation_id):
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    conversation_data = conversation_ref.get().to_dict()
-    return conversation_data
+    item = _conversation_index_item(uid, conversation_id)
+    if not item:
+        return None
+    return _normalize_conversation_item(item)
 
 
 @prepare_for_read(decrypt_func=_prepare_conversation_for_read)
@@ -185,38 +303,35 @@ def get_conversations(
     folder_id: Optional[str] = None,
     starred: Optional[bool] = None,
 ):
-    conversations_ref = db.collection('users').document(uid).collection(conversations_collection)
+    filter_expression = None
     if not include_discarded:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('discarded', '==', False))
-    if len(statuses) > 0:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('status', 'in', statuses))
-
+        filter_expression = Attr('discarded').eq(False)
+    if statuses:
+        expr = Attr('status').is_in(statuses)
+        filter_expression = expr if filter_expression is None else filter_expression & expr
     if categories:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('structured.category', 'in', categories))
-
+        expr = Attr('structured_category').is_in(categories)
+        filter_expression = expr if filter_expression is None else filter_expression & expr
     if folder_id:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('folder_id', '==', folder_id))
-
+        expr = Attr('folder_id').eq(folder_id)
+        filter_expression = expr if filter_expression is None else filter_expression & expr
     if starred is not None:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('starred', '==', starred))
+        expr = Attr('starred').eq(starred)
+        filter_expression = expr if filter_expression is None else filter_expression & expr
 
-    # Apply date range filters if provided
-    if start_date:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('created_at', '>=', start_date))
-    if end_date:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('created_at', '<=', end_date))
-
-    # Sort
-    conversations_ref = conversations_ref.order_by('created_at', direction=firestore.Query.DESCENDING)
-
-    # Limits
-    conversations_ref = conversations_ref.limit(limit).offset(offset)
-
-    conversations = [doc.to_dict() for doc in conversations_ref.stream()]
-    return conversations
+    return _query_conversations(
+        uid=uid,
+        start_date=start_date,
+        end_date=end_date,
+        filter_expression=filter_expression,
+        scan_forward=False,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @prepare_for_read(decrypt_func=_prepare_conversation_for_read)
+@with_photos(get_conversation_photos)
 def get_conversations_without_photos(
     uid: str,
     limit: int = 100,
@@ -231,40 +346,44 @@ def get_conversations_without_photos(
     Same as get_conversations but without loading photos.
     Much faster for bulk operations like Wrapped where photos aren't needed.
     """
-    conversations_ref = db.collection('users').document(uid).collection(conversations_collection)
+    filter_expression = None
     if not include_discarded:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('discarded', '==', False))
-    if len(statuses) > 0:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('status', 'in', statuses))
-
+        filter_expression = Attr('discarded').eq(False)
+    if statuses:
+        expr = Attr('status').is_in(statuses)
+        filter_expression = expr if filter_expression is None else filter_expression & expr
     if categories:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('structured.category', 'in', categories))
+        expr = Attr('structured_category').is_in(categories)
+        filter_expression = expr if filter_expression is None else filter_expression & expr
 
-    # Apply date range filters if provided
-    if start_date:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('created_at', '>=', start_date))
-    if end_date:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('created_at', '<=', end_date))
-
-    # Sort
-    conversations_ref = conversations_ref.order_by('created_at', direction=firestore.Query.DESCENDING)
-
-    # Limits
-    conversations_ref = conversations_ref.limit(limit).offset(offset)
-
-    conversations = [doc.to_dict() for doc in conversations_ref.stream()]
-    return conversations
+    return _query_conversations(
+        uid=uid,
+        start_date=start_date,
+        end_date=end_date,
+        filter_expression=filter_expression,
+        scan_forward=False,
+        limit=limit,
+        offset=offset,
+    )
 
 
 def update_conversation(uid: str, conversation_id: str, update_data: dict):
-    doc_ref = db.collection('users').document(uid).collection(conversations_collection).document(conversation_id)
-    doc_snapshot = doc_ref.get()
-    if not doc_snapshot.exists:
+    key = _conversation_key_from_id(uid, conversation_id)
+    if not key:
         return
 
-    doc_level = doc_snapshot.to_dict().get('data_protection_level', 'standard')
+    item = _conversation_index_item(uid, conversation_id)
+    doc_level = item.get('data_protection_level', 'standard')
     prepared_data = _prepare_conversation_for_write(update_data, uid, doc_level)
-    doc_ref.update(prepared_data)
+    if 'structured.category' in prepared_data:
+        prepared_data['structured_category'] = prepared_data.get('structured.category')
+    elif isinstance(prepared_data.get('structured'), dict) and prepared_data['structured'].get('category'):
+        prepared_data['structured_category'] = prepared_data['structured']['category']
+    prepared_data = _prepare_datetime_fields(prepared_data)
+    update_payload = build_update_expression(prepared_data)
+    if not update_payload.get("UpdateExpression"):
+        return
+    table.update_item(Key=key, **update_payload)
 
 
 def create_audio_files_from_chunks(
@@ -358,22 +477,16 @@ def _finalize_audio_file_group(
 
 
 def update_conversation_title(uid: str, conversation_id: str, title: str):
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-
-    doc_snapshot = conversation_ref.get()
-    if not doc_snapshot.exists:
+    key = _conversation_key_from_id(uid, conversation_id)
+    if not key:
         return
-
-    conversation_ref.update({'structured.title': title})
+    update_payload = build_update_expression({'structured.title': title})
+    table.update_item(Key=key, **update_payload)
 
 
 def delete_conversation_photos(uid: str, conversation_id: str) -> int:
     """
     Delete all photos in a conversation's photos subcollection.
-
-    IMPORTANT: Firestore does NOT cascade delete subcollections when you delete
-    a parent document. This function must be called before deleting a conversation.
 
     Args:
         uid: User ID
@@ -382,32 +495,17 @@ def delete_conversation_photos(uid: str, conversation_id: str) -> int:
     Returns:
         Number of photos deleted
     """
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    photos_ref = conversation_ref.collection('photos')
+    pk = build_user_pk(uid)
+    response = query_by_prefix(table, pk, build_photo_sk(conversation_id, ""))
+    items = response.get("Items", [])
+    if not items:
+        return 0
 
-    # Get all photo documents
-    photos = photos_ref.stream()
     deleted_count = 0
-
-    # Delete in batches of 500 (Firestore batch limit)
-    batch = db.batch()
-    batch_count = 0
-
-    for photo_doc in photos:
-        batch.delete(photo_doc.reference)
-        batch_count += 1
-        deleted_count += 1
-
-        if batch_count >= 500:
-            batch.commit()
-            batch = db.batch()
-            batch_count = 0
-
-    # Commit remaining
-    if batch_count > 0:
-        batch.commit()
-
+    with table.batch_writer() as batch:
+        for item in items:
+            batch.delete_item(Key={"pk": item["pk"], "sk": item["sk"]})
+            deleted_count += 1
     return deleted_count
 
 
@@ -422,9 +520,10 @@ def delete_conversation(uid, conversation_id):
     # Delete photos subcollection first
     delete_conversation_photos(uid, conversation_id)
 
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    conversation_ref.delete()
+    key = _conversation_key_from_id(uid, conversation_id)
+    if not key:
+        return
+    table.delete_item(Key=key)
 
 
 def update_conversation_merged_data(uid: str, conversation_id: str, merged_data: dict):
@@ -439,14 +538,18 @@ def update_conversation_merged_data(uid: str, conversation_id: str, merged_data:
         conversation_id: Primary conversation ID to update
         merged_data: Dictionary containing all merged fields
     """
-    doc_ref = db.collection('users').document(uid).collection(conversations_collection).document(conversation_id)
-    doc_snapshot = doc_ref.get()
-    if not doc_snapshot.exists:
+    key = _conversation_key_from_id(uid, conversation_id)
+    if not key:
         return
 
-    doc_level = doc_snapshot.to_dict().get('data_protection_level', 'standard')
+    item = _conversation_index_item(uid, conversation_id)
+    doc_level = item.get('data_protection_level', 'standard')
     prepared_data = _prepare_conversation_for_write(merged_data, uid, doc_level)
-    doc_ref.update(prepared_data)
+    prepared_data = _prepare_datetime_fields(prepared_data)
+    update_payload = build_update_expression(prepared_data)
+    if not update_payload.get("UpdateExpression"):
+        return
+    table.update_item(Key=key, **update_payload)
 
 
 def delete_conversations_by_source(uid: str, source: str, batch_size: int = 450) -> int:
@@ -461,26 +564,28 @@ def delete_conversations_by_source(uid: str, source: str, batch_size: int = 450)
     Returns:
         Number of deleted conversations
     """
-    user_ref = db.collection('users').document(uid)
-    conversations_ref = user_ref.collection(conversations_collection)
-
+    pk = build_user_pk(uid)
     total_deleted = 0
+    last_key = None
 
     while True:
-        # Query for conversations with matching source
-        query = conversations_ref.where(filter=FieldFilter('source', '==', source)).limit(batch_size)
-        docs = list(query.stream())
-
-        if not docs:
+        response = query_by_prefix(
+            table,
+            pk,
+            "CONV#",
+            limit=batch_size,
+            exclusive_start_key=last_key,
+            filter_expression=Attr('source').eq(source),
+        )
+        items = response.get("Items", [])
+        if not items:
             break
-
-        batch = db.batch()
-        for doc in docs:
-            batch.delete(doc.reference)
-            total_deleted += 1
-        batch.commit()
-
-        if len(docs) < batch_size:
+        with table.batch_writer() as batch:
+            for item in items:
+                batch.delete_item(Key={"pk": item["pk"], "sk": item["sk"]})
+                total_deleted += 1
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
             break
 
     return total_deleted
@@ -489,35 +594,29 @@ def delete_conversations_by_source(uid: str, source: str, batch_size: int = 450)
 @prepare_for_read(decrypt_func=_prepare_conversation_for_read)
 @with_photos(get_conversation_photos)
 def filter_conversations_by_date(uid, start_date, end_date):
-    user_ref = db.collection('users').document(uid)
-    query = (
-        user_ref.collection(conversations_collection)
-        .where(filter=FieldFilter('created_at', '>=', start_date))
-        .where(filter=FieldFilter('created_at', '<=', end_date))
-        .where(filter=FieldFilter('discarded', '==', False))
-        .order_by('created_at', direction=firestore.Query.DESCENDING)
+    return _query_conversations(
+        uid=uid,
+        start_date=start_date,
+        end_date=end_date,
+        filter_expression=Attr('discarded').eq(False),
+        scan_forward=False,
+        limit=1000,
+        offset=0,
     )
-    conversations = [doc.to_dict() for doc in query.stream()]
-    return conversations
 
 
 @prepare_for_read(decrypt_func=_prepare_conversation_for_read)
 @with_photos(get_conversation_photos)
 def get_conversations_by_id(uid, conversation_ids):
-    user_ref = db.collection('users').document(uid)
-    conversations_ref = user_ref.collection(conversations_collection)
-
-    doc_refs = [conversations_ref.document(str(conversation_id)) for conversation_id in conversation_ids]
-    docs = db.get_all(doc_refs)
-
     conversations = []
-    for doc in docs:
-        if doc.exists:
-            data = doc.to_dict()
-            if data.get('discarded'):
-                continue
-            conversations.append(data)
-
+    for conversation_id in conversation_ids:
+        item = _conversation_index_item(uid, str(conversation_id))
+        if not item:
+            continue
+        data = _normalize_conversation_item(item)
+        if data.get('discarded'):
+            continue
+        conversations.append(data)
     return conversations
 
 
@@ -532,40 +631,34 @@ def get_conversations_to_migrate(uid: str, target_level: str) -> List[dict]:
     and filtering them in memory. This simplifies the code but may be less performant for
     users with a very large number of documents.
     """
-    conversations_ref = db.collection('users').document(uid).collection(conversations_collection)
-    all_conversations = conversations_ref.select(['data_protection_level', 'visibility']).stream()
-
+    pk = build_user_pk(uid)
+    response = query_by_prefix(table, pk, "CONV#")
     to_migrate = []
-    for doc in all_conversations:
-        doc_data = doc.to_dict()
+    for doc in response.get("Items", []):
+        doc_data = _normalize_conversation_item(doc)
         if doc_data.get('visibility') in ['public', 'shared']:
             continue
 
         current_level = doc_data.get('data_protection_level', 'standard')
         if target_level != current_level:
-            to_migrate.append({'id': doc.id, 'type': 'conversation'})
+            to_migrate.append({'id': doc_data.get('id'), 'type': 'conversation'})
 
     return to_migrate
 
 
 def migrate_conversations_level_batch(uid: str, conversation_ids: List[str], target_level: str):
     """
-    Migrates a batch of conversations to the target protection level, committing in batches of 450.
+    Migrates a batch of conversations to the target protection level.
     """
-    batch = db.batch()
-    batch_count = 0
-    conversations_ref = db.collection('users').document(uid).collection(conversations_collection)
-    doc_refs = [conversations_ref.document(conv_id) for conv_id in conversation_ids]
-    doc_snapshots = db.get_all(
-        doc_refs, field_paths=['data_protection_level', 'transcript_segments', 'transcript_segments_compressed']
-    )
-
-    for doc_snapshot in doc_snapshots:
-        if not doc_snapshot.exists:
-            print(f"Conversation {doc_snapshot.id} not found, skipping.")
+    for conversation_id in conversation_ids:
+        key = _conversation_key_from_id(uid, conversation_id)
+        if not key:
             continue
 
-        conversation_data = doc_snapshot.to_dict()
+        item = _conversation_index_item(uid, conversation_id)
+        if not item:
+            continue
+        conversation_data = _normalize_conversation_item(item)
         current_level = conversation_data.get('data_protection_level', 'standard')
 
         if current_level == target_level:
@@ -578,55 +671,37 @@ def migrate_conversations_level_batch(uid: str, conversation_ids: List[str], tar
         update_payload = {'transcript_segments': plain_data.get('transcript_segments')}
         prepared_payload = _prepare_conversation_for_write(update_payload, uid, target_level)
 
-        # Update the document with the migrated data and the new protection level.
         update_data = {
             'data_protection_level': target_level,
+            'transcript_segments': prepared_payload.get('transcript_segments'),
+            'transcript_segments_compressed': prepared_payload.get('transcript_segments_compressed'),
         }
-        if 'transcript_segments' in prepared_payload:
-            update_data['transcript_segments'] = prepared_payload['transcript_segments']
-            update_data['transcript_segments_compressed'] = prepared_payload.get(
-                'transcript_segments_compressed', False
-            )
+        update_payload = build_update_expression(update_data)
+        if update_payload.get("UpdateExpression"):
+            table.update_item(Key=key, **update_payload)
 
-        if not update_data.get('transcript_segments_compressed'):
-            update_data['transcript_segments_compressed'] = firestore.DELETE_FIELD
+        # Now migrate photos for this conversation
+        photos = get_conversation_photos(uid, conversation_id)
+        if not photos:
+            continue
 
-        batch.update(doc_snapshot.reference, update_data)
-        batch_count += 1
-        if batch_count >= 100:
-            batch.commit()
-            batch = db.batch()
-            batch_count = 0
-
-        # Now migrate photos for this conversation in the same batch
-        photos_ref = doc_snapshot.reference.collection('photos')
-        photos_stream = photos_ref.select(['data_protection_level', 'base64']).stream()
-        for photo_doc in photos_stream:
-            photo_data = photo_doc.to_dict()
-            current_photo_level = photo_data.get('data_protection_level', 'standard')
+        for photo in photos:
+            photo_id = photo.get('id')
+            if not photo_id:
+                continue
+            current_photo_level = photo.get('data_protection_level', 'standard')
             if current_photo_level == target_level:
                 continue
-
-            # Decrypt first to get a clean state
-            plain_photo_data = _prepare_photo_for_read(photo_data, uid)
-
-            # Prepare the specific fields for update
+            plain_photo_data = _prepare_photo_for_read(photo, uid)
             photo_update_payload = {'data_protection_level': target_level}
             if target_level == 'enhanced':
                 photo_update_payload['base64'] = encryption.encrypt(plain_photo_data['base64'], uid)
-            else:  # Moving from enhanced to standard
+            else:
                 photo_update_payload['base64'] = plain_photo_data['base64']
-
-            # Add photo update to the batch
-            batch.update(photo_doc.reference, photo_update_payload)
-            batch_count += 1
-            if batch_count >= 100:
-                batch.commit()
-                batch = db.batch()
-                batch_count = 0
-
-    if batch_count > 0:
-        batch.commit()
+            photo_key = build_photo_key(uid, conversation_id, photo_id)
+            update_payload = build_update_expression(photo_update_payload)
+            if update_payload.get("UpdateExpression"):
+                table.update_item(Key={"pk": photo_key.partition_key, "sk": photo_key.sort_key}, **update_payload)
 
 
 # **************************************
@@ -637,53 +712,47 @@ def migrate_conversations_level_batch(uid: str, conversation_ids: List[str], tar
 @prepare_for_read(decrypt_func=_prepare_conversation_for_read)
 @with_photos(get_conversation_photos)
 def get_in_progress_conversation(uid: str):
-    user_ref = db.collection('users').document(uid)
-    conversations_ref = (
-        user_ref.collection(conversations_collection)
-        .where(filter=FieldFilter('status', '==', 'in_progress'))
-        .order_by('created_at', direction=firestore.Query.DESCENDING)
-        .limit(1)
+    conversations = _query_conversations(
+        uid=uid,
+        filter_expression=Attr('status').eq('in_progress'),
+        scan_forward=False,
+        limit=1,
+        offset=0,
     )
-    docs = [doc.to_dict() for doc in conversations_ref.stream()]
-    conversation = docs[0] if docs else None
-    return conversation
+    return conversations[0] if conversations else None
 
 
 @prepare_for_read(decrypt_func=_prepare_conversation_for_read)
 @with_photos(get_conversation_photos)
 def get_in_progress_conversations(uid: str):
     """Get all in-progress conversations for a user, ordered by created_at descending."""
-    user_ref = db.collection('users').document(uid)
-    conversations_ref = (
-        user_ref.collection(conversations_collection)
-        .where(filter=FieldFilter('status', '==', 'in_progress'))
-        .order_by('created_at', direction=firestore.Query.DESCENDING)
+    return _query_conversations(
+        uid=uid,
+        filter_expression=Attr('status').eq('in_progress'),
+        scan_forward=False,
+        limit=1000,
+        offset=0,
     )
-    conversations = [doc.to_dict() for doc in conversations_ref.stream()]
-    return conversations
 
 
 @prepare_for_read(decrypt_func=_prepare_conversation_for_read)
 @with_photos(get_conversation_photos)
 def get_processing_conversations(uid: str):
-    user_ref = db.collection('users').document(uid)
-    conversations_ref = user_ref.collection(conversations_collection).where(
-        filter=FieldFilter('status', '==', 'processing')
+    return _query_conversations(
+        uid=uid,
+        filter_expression=Attr('status').eq('processing'),
+        scan_forward=False,
+        limit=1000,
+        offset=0,
     )
-    conversations = [doc.to_dict() for doc in conversations_ref.stream()]
-    return conversations
 
 
 def update_conversation_status(uid: str, conversation_id: str, status: str):
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    conversation_ref.update({'status': status})
+    update_conversation(uid, conversation_id, {'status': status})
 
 
 def set_conversation_as_discarded(uid: str, conversation_id: str):
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    conversation_ref.update({'discarded': True})
+    update_conversation(uid, conversation_id, {'discarded': True})
 
 
 # *********************************
@@ -713,49 +782,34 @@ def get_action_items(
     end_date: Optional[datetime] = None,
 ):
     """Fetch action items directly from conversations collection"""
-    conversations_ref = db.collection('users').document(uid).collection(conversations_collection)
+    conversations = _query_conversations(
+        uid=uid,
+        start_date=start_date,
+        end_date=end_date,
+        filter_expression=Attr('status').eq('completed'),
+        scan_forward=False,
+        limit=1000,
+        offset=0,
+    )
 
-    # Only get completed conversations with action items
-    conversations_ref = conversations_ref.where(filter=FieldFilter('status', '==', 'completed'))
-
-    # Apply date range filters if provided
-    if start_date:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('created_at', '>=', start_date))
-    if end_date:
-        conversations_ref = conversations_ref.where(filter=FieldFilter('created_at', '<=', end_date))
-
-    # Sort by created_at descending
-    conversations_ref = conversations_ref.order_by('created_at', direction=firestore.Query.DESCENDING)
-
-    # Get all conversations with action items
-    conversations = []
-    for doc in conversations_ref.stream():
-        conversation_data = doc.to_dict()
-
-        # Check if conversation has action items
-        structured = conversation_data.get('structured', {})
-        raw_action_items = structured.get('action_items', [])
-
-        if raw_action_items:
-            # Decrypt conversation data for proper reading
-            decrypted_data = _prepare_conversation_for_read(conversation_data, uid)
-            conversations.append(decrypted_data)
-
-    # Extract and flatten action items with metadata
     action_items = []
     for conversation in conversations:
-        conversation_id = conversation['id']
-        conversation_title = conversation.get('structured', {}).get('title', 'Untitled')
-        conversation_created_at = _ensure_timezone_aware(conversation['created_at'])
+        structured = conversation.get('structured', {})
+        raw_action_items = structured.get('action_items', [])
+        if not raw_action_items:
+            continue
 
-        raw_items = conversation.get('structured', {}).get('action_items', [])
+        decrypted_data = _prepare_conversation_for_read(conversation, uid)
+        conversation_id = decrypted_data['id']
+        conversation_title = decrypted_data.get('structured', {}).get('title', 'Untitled')
+        conversation_created_at = _ensure_timezone_aware(decrypted_data['created_at'])
+
+        raw_items = decrypted_data.get('structured', {}).get('action_items', [])
 
         for idx, item in enumerate(raw_items):
-            # Skip deleted items
             if isinstance(item, dict) and item.get('deleted', False):
                 continue
 
-            # Skip completed items if not requested
             is_completed = False
             if isinstance(item, dict):
                 is_completed = item.get('completed', False)
@@ -763,7 +817,6 @@ def get_action_items(
             if not include_completed and is_completed:
                 continue
 
-            # Handle backwards compatibility for dates
             created_at = None
             completed_at = None
 
@@ -771,17 +824,14 @@ def get_action_items(
                 created_at = item.get('created_at')
                 completed_at = item.get('completed_at')
 
-            # Ensure timezone awareness for action item dates
             if created_at is not None:
                 created_at = _ensure_timezone_aware(created_at)
             if completed_at is not None:
                 completed_at = _ensure_timezone_aware(completed_at)
 
-            # Fallback to conversation created_at if dates are missing
             if created_at is None:
                 created_at = conversation_created_at
 
-            # If item is completed but no completed_at date, use conversation created_at
             if is_completed and completed_at is None:
                 completed_at = conversation_created_at
 
@@ -799,10 +849,7 @@ def get_action_items(
             }
             action_items.append(action_item_data)
 
-    # Sort by newest first
     action_items.sort(key=lambda x: -x['conversation_created_at'].timestamp())
-
-    # Apply pagination
     start_idx = offset
     end_idx = offset + limit
 
@@ -815,23 +862,23 @@ def get_action_items(
 
 
 def update_conversation_finished_at(uid: str, conversation_id: str, finished_at: datetime):
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    conversation_ref.update({'finished_at': finished_at})
+    update_conversation(uid, conversation_id, {'finished_at': finished_at})
 
 
 def update_conversation_segments(uid: str, conversation_id: str, segments: List[dict], finished_at: datetime = None):
-    doc_ref = db.collection('users').document(uid).collection(conversations_collection).document(conversation_id)
-    doc_snapshot = doc_ref.get(field_paths=['data_protection_level'])
-    if not doc_snapshot.exists:
+    item = _conversation_index_item(uid, conversation_id)
+    if not item:
         return
 
-    doc_level = doc_snapshot.to_dict().get('data_protection_level', 'standard')
+    doc_level = item.get('data_protection_level', 'standard')
     update_payload = {'transcript_segments': segments}
     if finished_at:
         update_payload['finished_at'] = finished_at
     prepared_payload = _prepare_conversation_for_write(update_payload, uid, doc_level)
-    doc_ref.update(prepared_payload)
+    prepared_payload = _prepare_datetime_fields(prepared_payload)
+    update_expression = build_update_expression(prepared_payload)
+    if update_expression.get("UpdateExpression"):
+        table.update_item(Key={"pk": item["pk"], "sk": item["sk"]}, **update_expression)
 
 
 # ***********************************
@@ -840,36 +887,27 @@ def update_conversation_segments(uid: str, conversation_id: str, segments: List[
 
 
 def set_conversation_visibility(uid: str, conversation_id: str, visibility: str):
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    conversation_ref.update({'visibility': visibility})
+    update_conversation(uid, conversation_id, {'visibility': visibility})
 
 
 def set_conversation_starred(uid: str, conversation_id: str, starred: bool):
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    conversation_ref.update({'starred': starred})
+    update_conversation(uid, conversation_id, {'starred': starred})
 
 
 def unlock_all_conversations(uid: str):
     """
     Finds all conversations for a user with is_locked: True and updates them to is_locked = False.
     """
-    conversations_ref = db.collection('users').document(uid).collection(conversations_collection)
-    locked_conversations_query = conversations_ref.where(filter=FieldFilter('is_locked', '==', True))
+    conversations = _query_conversations(
+        uid=uid,
+        filter_expression=Attr('is_locked').eq(True),
+        scan_forward=False,
+        limit=1000,
+        offset=0,
+    )
 
-    batch = db.batch()
-    docs = locked_conversations_query.stream()
-    count = 0
-    for doc in docs:
-        batch.update(doc.reference, {'is_locked': False})
-        count += 1
-        if count >= 499:  # Firestore batch limit is 500
-            batch.commit()
-            batch = db.batch()
-            count = 0
-    if count > 0:
-        batch.commit()
+    for conversation in conversations:
+        update_conversation(uid, conversation['id'], {'is_locked': False})
     print(f"Unlocked all conversations for user {uid}")
 
 
@@ -879,7 +917,6 @@ def get_public_conversations(data: List[Tuple[str, str]]):
     """
     conversations = []
     for uid, conversation_id in data:
-        # get_conversation is already decorated to return a fully populated and decrypted conversation
         conversation_data = get_conversation(uid=uid, conversation_id=conversation_id)
         if conversation_data and conversation_data.get('visibility') == 'public':
             conversations.append(conversation_data)
@@ -898,71 +935,70 @@ def set_postprocessing_status(
     fail_reason: str = None,
     model: PostProcessingModel = PostProcessingModel.fal_whisperx,
 ):
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    conversation_ref.update(
-        {'postprocessing.status': status, 'postprocessing.model': model, 'postprocessing.fail_reason': fail_reason}
+    update_conversation(
+        uid,
+        conversation_id,
+        {'postprocessing.status': status, 'postprocessing.model': model, 'postprocessing.fail_reason': fail_reason},
     )
 
 
 def store_model_segments_result(uid: str, conversation_id: str, model_name: str, segments: List[TranscriptSegment]):
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    segments_ref = conversation_ref.collection(model_name)
-    batch = db.batch()
-    for i, segment in enumerate(segments):
-        segment_id = str(uuid.uuid4())
-        segment_ref = segments_ref.document(segment_id)
-        batch.set(segment_ref, segment.dict())
-        if i >= 400:
-            batch.commit()
-            batch = db.batch()
-    batch.commit()
+    pk = build_user_pk(uid)
+    with table.batch_writer() as batch:
+        for segment in segments:
+            segment_id = str(uuid.uuid4())
+            item = segment.dict()
+            start_key = int(segment.start * 1000) if segment.start is not None else 0
+            item.update(
+                {
+                    "pk": pk,
+                    "sk": f"CONVMODEL#{conversation_id}#{model_name}#{start_key:010d}#{segment_id}",
+                    "entity_type": "conversation_model_segment",
+                    "conversation_id": conversation_id,
+                    "model_name": model_name,
+                    "id": segment_id,
+                }
+            )
+            batch.put_item(Item=item)
 
 
 def store_model_emotion_predictions_result(
     uid: str, conversation_id: str, model_name: str, predictions: List[hume.HumeJobModelPredictionResponseModel]
 ):
-    now = datetime.now()
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    predictions_ref = conversation_ref.collection(model_name)
-    batch = db.batch()
-    count = 0
-    for prediction in predictions:
-        prediction_id = str(uuid.uuid4())
-        prediction_ref = predictions_ref.document(prediction_id)
-        batch.set(
-            prediction_ref,
-            {
-                "created_at": now,
-                "start": prediction.time[0],
-                "end": prediction.time[1],
-                "emotions": json.dumps(hume.HumePredictionEmotionResponseModel.to_multi_dict(prediction.emotions)),
-            },
-        )
-        count = count + 1
-        if count >= 100:
-            batch.commit()
-            batch = db.batch()
-            count = 0
-    batch.commit()
+    now = datetime.now(timezone.utc)
+    pk = build_user_pk(uid)
+    with table.batch_writer() as batch:
+        for prediction in predictions:
+            prediction_id = str(uuid.uuid4())
+            start_key = int(prediction.time[0] * 1000)
+            batch.put_item(
+                Item={
+                    "pk": pk,
+                    "sk": f"CONVMODEL#{conversation_id}#{model_name}#{start_key:010d}#{prediction_id}",
+                    "entity_type": "conversation_model_emotion",
+                    "conversation_id": conversation_id,
+                    "model_name": model_name,
+                    "id": prediction_id,
+                    "created_at": now.isoformat(),
+                    "start": prediction.time[0],
+                    "end": prediction.time[1],
+                    "emotions": json.dumps(hume.HumePredictionEmotionResponseModel.to_multi_dict(prediction.emotions)),
+                }
+            )
 
 
 def get_conversation_transcripts_by_model(uid: str, conversation_id: str):
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-    deepgram_ref = conversation_ref.collection('deepgram_streaming')
-    soniox_ref = conversation_ref.collection('soniox_streaming')
-    speechmatics_ref = conversation_ref.collection('speechmatics_streaming')
-    whisperx_ref = conversation_ref.collection('fal_whisperx')
-
-    return {
-        'deepgram': list(sorted([doc.to_dict() for doc in deepgram_ref.stream()], key=lambda x: x['start'])),
-        'soniox': list(sorted([doc.to_dict() for doc in soniox_ref.stream()], key=lambda x: x['start'])),
-        'speechmatics': list(sorted([doc.to_dict() for doc in speechmatics_ref.stream()], key=lambda x: x['start'])),
-        'whisperx': list(sorted([doc.to_dict() for doc in whisperx_ref.stream()], key=lambda x: x['start'])),
-    }
+    pk = build_user_pk(uid)
+    result = {}
+    for model_name in ['deepgram_streaming', 'soniox_streaming', 'speechmatics_streaming', 'fal_whisperx']:
+        response = query_by_prefix(table, pk, f"CONVMODEL#{conversation_id}#{model_name}#")
+        items = [convert_decimals(item) for item in response.get("Items", [])]
+        for item in items:
+            item.pop("pk", None)
+            item.pop("sk", None)
+            item.pop("entity_type", None)
+        result[model_name.replace('_streaming', '')] = list(sorted(items, key=lambda x: x.get('start', 0)))
+    return result
 
 
 # ***********************************
@@ -971,24 +1007,27 @@ def get_conversation_transcripts_by_model(uid: str, conversation_id: str):
 
 
 def store_conversation_photos(uid: str, conversation_id: str, photos: List[ConversationPhoto]):
-    user_ref = db.collection('users').document(uid)
-    conversation_ref = user_ref.collection(conversations_collection).document(conversation_id)
-
-    conversation_snapshot = conversation_ref.get(field_paths=['data_protection_level'])
+    conversation_snapshot = _conversation_index_item(uid, conversation_id)
     level = 'standard'
-    if conversation_snapshot.exists:
-        level = conversation_snapshot.to_dict().get('data_protection_level', 'standard')
+    if conversation_snapshot:
+        level = conversation_snapshot.get('data_protection_level', 'standard')
 
-    photos_ref = conversation_ref.collection('photos')
-    batch = db.batch()
-    for photo in photos:
-        photo_id = photo.id or str(uuid.uuid4())
-        photo_ref = photos_ref.document(photo_id)
-        data = photo.dict()
-        data['id'] = photo_id
-        prepared_data = _prepare_photo_for_write(data, uid, level)
-        batch.set(photo_ref, prepared_data)
-    batch.commit()
+    pk = build_user_pk(uid)
+    with table.batch_writer() as batch:
+        for photo in photos:
+            photo_id = photo.id or str(uuid.uuid4())
+            data = photo.dict()
+            data['id'] = photo_id
+            prepared_data = _prepare_photo_for_write(data, uid, level)
+            prepared_data.update(
+                {
+                    "pk": pk,
+                    "sk": build_photo_sk(conversation_id, photo_id),
+                    "entity_type": "conversation_photo",
+                    "conversation_id": conversation_id,
+                }
+            )
+            batch.put_item(Item=prepared_data)
 
 
 # ********************************
@@ -1002,25 +1041,24 @@ def get_closest_conversation_to_timestamps(uid: str, start_timestamp: int, end_t
     start_threshold = datetime.fromtimestamp(start_timestamp, tz=timezone.utc) - timedelta(minutes=2)
     end_threshold = datetime.fromtimestamp(end_timestamp, tz=timezone.utc) + timedelta(minutes=2)
 
-    query = (
-        db.collection('users')
-        .document(uid)
-        .collection(conversations_collection)
-        .where(filter=FieldFilter('finished_at', '>=', start_threshold))
-        .where(filter=FieldFilter('started_at', '<=', end_threshold))
-        .order_by('created_at', direction=firestore.Query.DESCENDING)
+    conversations = _query_conversations(
+        uid=uid,
+        start_date=start_threshold,
+        end_date=end_threshold,
+        filter_expression=Attr('finished_at').gte(start_threshold.isoformat())
+        & Attr('started_at').lte(end_threshold.isoformat()),
+        scan_forward=False,
+        limit=200,
+        offset=0,
     )
-
-    conversations = [doc.to_dict() for doc in query.stream()]
     print('get_closest_conversation_to_timestamps len(conversations)', len(conversations))
     if not conversations:
         return None
 
     print('get_closest_conversation_to_timestamps found:')
     for conversation in conversations:
-        print('-', conversation['id'], conversation['started_at'], conversation['finished_at'])
+        print('-', conversation['id'], conversation.get('started_at'), conversation.get('finished_at'))
 
-    # get the conversation that has the closest start timestamp or end timestamp
     closest_conversation = None
     min_diff = float('inf')
     for conversation in conversations:
@@ -1032,21 +1070,19 @@ def get_closest_conversation_to_timestamps(uid: str, start_timestamp: int, end_t
             min_diff = min(diff1, diff2)
             closest_conversation = conversation
 
-    print('get_closest_conversation_to_timestamps closest_conversation:', closest_conversation['id'])
+    if closest_conversation:
+        print('get_closest_conversation_to_timestamps closest_conversation:', closest_conversation['id'])
     return closest_conversation
 
 
 @prepare_for_read(decrypt_func=_prepare_conversation_for_read)
 @with_photos(get_conversation_photos)
 def get_last_completed_conversation(uid: str) -> Optional[dict]:
-    query = (
-        db.collection('users')
-        .document(uid)
-        .collection(conversations_collection)
-        .where(filter=FieldFilter('status', '==', ConversationStatus.completed))
-        .order_by('created_at', direction=firestore.Query.DESCENDING)
-        .limit(1)
+    conversations = _query_conversations(
+        uid=uid,
+        filter_expression=Attr('status').eq(ConversationStatus.completed),
+        scan_forward=False,
+        limit=1,
+        offset=0,
     )
-    conversations = [doc.to_dict() for doc in query.stream()]
-    conversation = conversations[0] if conversations else None
-    return conversation
+    return conversations[0] if conversations else None

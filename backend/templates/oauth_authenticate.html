@@ -5,12 +5,6 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Omi</title>
-    <!-- Include Firebase SDKs -->
-    <script src="https://www.gstatic.com/firebasejs/9.6.1/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/9.6.1/firebase-auth-compat.js"></script>
-    <!-- Include FirebaseUI for easy login UI, or use custom Firebase auth calls -->
-    <script src="https://www.gstatic.com/firebasejs/ui/6.0.1/firebase-ui-auth.js"></script>
-    <link type="text/css" rel="stylesheet" href="https://www.gstatic.com/firebasejs/ui/6.0.1/firebase-ui-auth.css" />
     <style>
         body {
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -82,7 +76,6 @@
             text-align: left;
             margin-bottom: 8px;
             padding-left: 10px;
-            /* Align with items */
         }
 
         .permissions-list {
@@ -110,8 +103,21 @@
             font-size: 16px;
         }
 
-        #firebaseui-auth-container {
-            margin-top: 20px;
+        .auth-actions {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            margin-top: 16px;
+        }
+
+        .login-button {
+            background-color: #000;
+            color: #fff;
+            border: none;
+            border-radius: 6px;
+            padding: 12px 16px;
+            font-size: 15px;
+            cursor: pointer;
         }
 
         .error {
@@ -119,179 +125,97 @@
             margin-top: 15px;
             font-size: 14px;
         }
-
-        .card-footer {
-            padding: 16px 24px;
-            background-color: #f9f9f9;
-            border-top: 1px solid #eee;
-            font-size: 12px;
-            color: #777;
-            text-align: left;
-        }
-
-        .card-footer a {
-            color: #555;
-            text-decoration: underline;
-        }
-
-        /* FirebaseUI overrides for a cleaner look if needed */
-        .firebaseui-card-header {
-            display: none !important;
-        }
-
-        /* Hide FirebaseUI's own header */
-        .firebaseui-card-content {
-            padding: 0 !important;
-            box-shadow: none !important;
-        }
-
-        .firebaseui-list-item {
-            margin: 10px 0 !important;
-        }
-
-        .firebaseui-idp-button {
-            max-width: 100% !important;
-        }
     </style>
 </head>
 
 <body>
     <div class="oauth-card">
         <div class="card-header">
-            <span class="omi-logo">Omi</span>
-            <!-- Optionally, display user info if available: <span class="user-info">username@example.com</span> -->
+            <div class="omi-logo">Omi</div>
+            <div>Authorize App</div>
         </div>
         <div class="card-content">
             <div class="app-info">
-                {% if app_image %}
-                <img src="{{ app_image }}" alt="{{ app_name }} logo">
-                {% else %}
-                <img src="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🧩</text></svg>"
-                    alt="{{ app_name }} logo"> <!-- Placeholder icon -->
-                {% endif %}
+                <img src="{{ app_image }}" alt="{{ app_name }}">
                 <h1>{{ app_name }}</h1>
-                <p>wants to access your Omi account.</p>
+                <p>This app is requesting access to your Omi account.</p>
             </div>
 
-            {% if permissions %}
-            <div class="permissions-section">
-                <p class="permissions-title"><strong>{{ app_name }}</strong> wants to:</p>
-                <ul class="permissions-list">
-                    {% for perm in permissions %}
-                    <li><span class="perm-icon">{{ perm.icon }}</span> {{ perm.text }}</li>
-                    {% endfor %}
-                </ul>
-            </div>
-            {% endif %}
+            <div class="permissions-title">This app can:</div>
+            <ul class="permissions-list">
+                {% for permission in permissions %}
+                <li><span class="perm-icon">{{ permission.icon }}</span> {{ permission.text }}</li>
+                {% endfor %}
+            </ul>
 
-            <div id="firebaseui-auth-container"></div>
-            <div id="loader" style="display:none;">Loading...</div>
-            <div id="error-message" class="error"></div>
-        </div>
-        <div class="card-footer">
-            Make sure you trust <strong>{{ app_name }}</strong>.
-            By authorizing, you allow this app to use your data in accordance with Omi's <a
-                href="https://www.omi.me/pages/privacy">Terms of
-                Service</a> and <a href="https://www.omi.me/pages/privacy">Privacy Policy</a>.
+            <div class="auth-actions">
+                <button class="login-button" id="cognito-login">Continue with Omi</button>
+            </div>
+
+            <div id="error-message" class="error" style="display:none;"></div>
         </div>
     </div>
 
     <script>
-        // These values are passed from the backend template rendering
+        const cognitoDomain = "{{ cognito_domain }}";
+        const cognitoClientId = "{{ cognito_client_id }}";
+        const cognitoRedirectUri = "{{ cognito_redirect_uri }}";
         const appId = "{{ app_id }}";
-        const state = "{{ state }}";
+        const state = "{{ state or '' }}";
 
-        // Firebase configuration
-        const firebaseConfig = {
-            apiKey: "{{ firebase_api_key }}",
-            authDomain: "{{ firebase_auth_domain }}",
-            projectId: "{{ firebase_project_id }}"
-        };
-
-        // Initialize Firebase
-        firebase.initializeApp(firebaseConfig);
-
-        function isAppleDevice() {
-            return /Mac|iPod|iPhone|iPad/.test(navigator.platform);
+        function showError(message) {
+            const el = document.getElementById("error-message");
+            el.textContent = message;
+            el.style.display = "block";
         }
 
-        let signInOptions = [
-            firebase.auth.GoogleAuthProvider.PROVIDER_ID,
-        ];
-
-        if (isAppleDevice()) {
-            signInOptions.push('apple.com');
-        }
-
-        const uiConfig = {
-            signInFlow: 'popup', // Use popup flow instead of redirect
-            signInSuccessUrl: null, // We will handle redirect manually
-            signInOptions: signInOptions,
-            callbacks: {
-                signInSuccessWithAuthResult: function (authResult, redirectUrlParam) {
-                    document.getElementById('loader').style.display = 'block';
-                    document.getElementById('firebaseui-auth-container').style.display = 'none';
-                    document.getElementById('error-message').textContent = '';
-
-                    authResult.user.getIdToken().then(function (idToken) {
-                        // Send ID token to backend /oauth/token
-                        const formData = new FormData();
-                        formData.append('firebase_id_token', idToken);
-                        formData.append('app_id', appId);
-                        if (state) {
-                            formData.append('state', state);
-                        }
-
-                        fetch('/v1/oauth/token', {
-                            method: 'POST',
-                            body: formData
-                        })
-                            .then(response => {
-                                if (!response.ok) {
-                                    return response.json().then(err => {throw new Error(err.detail || 'Authentication failed');});
-                                }
-                                return response.json();
-                            })
-                            .then(data => {
-                                let finalRedirectUrl = data.redirect_url + "?uid=" + data.uid;
-                                if (data.state) {
-                                    finalRedirectUrl += "&state=" + data.state;
-                                }
-                                window.location.href = finalRedirectUrl;
-                            })
-                            .catch(error => {
-                                console.error('Error during token exchange:', error);
-                                document.getElementById('error-message').textContent = 'Error: ' + error.message;
-                                document.getElementById('loader').style.display = 'none';
-                                document.getElementById('firebaseui-auth-container').style.display = 'block'; // Show login again
-                            });
-                    }).catch(function (error) {
-                        console.error('Error getting ID token:', error);
-                        document.getElementById('error-message').textContent = 'Error: Could not get user token.';
-                        document.getElementById('loader').style.display = 'none';
-                        document.getElementById('firebaseui-auth-container').style.display = 'block';
-                    });
-
-                    return false;
-                },
-                signInFailure: function (error) {
-                    console.error('FirebaseUI signInFailure error:', error);
-                    document.getElementById('error-message').textContent = 'Sign-in failed. Code: ' + error.code + (error.message ? ' Message: ' + error.message : '');
-                    document.getElementById('loader').style.display = 'none';
-                    document.getElementById('firebaseui-auth-container').style.display = 'block'; // Show login again
-                },
-                uiShown: function () {
-                    console.log("FirebaseUI uiShown: UI has been rendered.");
-                    document.getElementById('loader').style.display = 'none';
-                }
+        function parseHashToken() {
+            const hash = window.location.hash.replace("#", "");
+            if (!hash) {
+                return null;
             }
-        };
+            const params = new URLSearchParams(hash);
+            return params.get("id_token");
+        }
 
-        // Initialize the FirebaseUI Widget using Firebase.
-        const ui = new firebaseui.auth.AuthUI(firebase.auth());
-        // The start method will wait until the DOM is loaded.
-        ui.start('#firebaseui-auth-container', uiConfig);
+        async function submitToken(idToken) {
+            const formData = new FormData();
+            formData.append("cognito_id_token", idToken);
+            formData.append("app_id", appId);
+            if (state) {
+                formData.append("state", state);
+            }
 
+            const response = await fetch("/v1/oauth/token", {
+                method: "POST",
+                body: formData
+            });
+
+            if (!response.ok) {
+                const text = await response.text();
+                showError("Authorization failed: " + text);
+                return;
+            }
+
+            const data = await response.json();
+            if (data.redirect_url) {
+                window.location.href = data.redirect_url + (data.state ? `?state=${encodeURIComponent(data.state)}` : "");
+            }
+        }
+
+        document.getElementById("cognito-login").addEventListener("click", () => {
+            if (!cognitoDomain || !cognitoClientId || !cognitoRedirectUri) {
+                showError("Cognito configuration missing.");
+                return;
+            }
+            const authorizeUrl = `https://${cognitoDomain}/oauth2/authorize?client_id=${encodeURIComponent(cognitoClientId)}&response_type=token&redirect_uri=${encodeURIComponent(cognitoRedirectUri)}&scope=openid+email+profile`;
+            window.location.href = authorizeUrl;
+        });
+
+        const token = parseHashToken();
+        if (token) {
+            submitToken(token).catch((err) => showError(err.message));
+        }
     </script>
 </body>
 

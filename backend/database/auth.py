@@ -1,26 +1,17 @@
-from firebase_admin import auth
-
 from database.redis_db import cache_user_name, get_cached_user_name
+from utils.cognito import get_user_from_cognito
 
 
 def get_user_from_uid(uid: str):
     try:
-        user = auth.get_user(uid) if uid else None
+        user = get_user_from_cognito(uid) if uid else None
     except Exception as e:
         print(e)
         user = None
     if not user:
         return None
 
-    return {
-        'uid': user.uid,
-        'email': user.email,
-        'email_verified': user.email_verified,
-        'phone_number': user.phone_number,
-        'display_name': user.display_name,
-        'photo_url': user.photo_url,
-        'disabled': user.disabled,
-    }
+    return user
 
 
 def get_user_name(uid: str, use_default: bool = True):

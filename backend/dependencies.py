@@ -2,11 +2,10 @@ from typing import List, Optional
 
 from fastapi import Depends, HTTPException, Security
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
-from firebase_admin import auth
-
 import database.mcp_api_key as mcp_api_key_db
 import database.dev_api_key as dev_api_key_db
 from utils.scopes import Scopes, has_scope
+from utils.cognito import InvalidCognitoTokenError, get_cognito_uid, verify_cognito_jwt
 
 bearer_scheme = HTTPBearer()
 
@@ -18,10 +17,13 @@ async def get_current_user_id(
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
         id_token = credentials.credentials
-        decoded_token = auth.verify_id_token(id_token)
-        return decoded_token["uid"]
-    except Exception as e:
-        print(f"Error verifying Firebase ID token: {e}")
+        decoded_token = verify_cognito_jwt(id_token)
+        uid = get_cognito_uid(decoded_token)
+        if not uid:
+            raise InvalidCognitoTokenError("Missing sub in token")
+        return uid
+    except InvalidCognitoTokenError as e:
+        print(f"Error verifying Cognito ID token: {e}")
         raise HTTPException(status_code=401, detail="Invalid authentication credentials")
 
 

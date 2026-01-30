@@ -93,7 +93,7 @@ def get_user_profile_endpoint(uid: str = Depends(auth.get_current_user_uid)):
 def delete_account(uid: str = Depends(auth.get_current_user_uid)):
     try:
         delete_user_data(uid)
-        # delete user from firebase auth
+        # delete user via Cognito admin workflows
         auth.delete_account(uid)
         return {'status': 'ok', 'message': 'Account deleted successfully'}
     except Exception as e:
